@@ -117,3 +117,36 @@ def test_gateway_backed_cli_keeps_vertex_credential_failure_copy(monkeypatch, tm
     err = capsys.readouterr().err
     assert "Vertex AI credentials could not be resolved" in err and "VERTEX_CREDENTIALS_PATH" in err, err
     assert mints == []
+
+
+_VERTEX_NATIVE = "https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/publishers/google"
+_VERTEX_OPENAPI = "https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/endpoints/openapi"
+
+
+def test_vertex_profile_supplies_native_gemini_client_only_on_publishers_google():
+    """The main agent reaches GeminiNativeClient through ``VertexProfile.create_client`` (no core import of
+    the Google plugin); the OpenAI-compat sibling keeps the standard client."""
+    import providers
+
+    vertex = providers.get_provider_profile("vertex")
+    client = vertex.create_client(api_key="ya29.tok", base_url=_VERTEX_NATIVE)
+    assert type(client).__name__ in {"GeminiClient", "GeminiNativeClient"}
+    assert client._headers()["Authorization"] == "Bearer ya29.tok"
+    assert vertex.create_client(api_key="ya29.tok", base_url=_VERTEX_OPENAPI) is None
+    assert vertex.strict_client is True
+
+
+def test_vertex_profile_native_base_sends_native_thinking_config_and_output_reservation():
+    import providers
+
+    from agent.gemini_model_family import GEMINI_DEFAULT_MAX_OUTPUT_TOKENS
+
+    vertex = providers.get_provider_profile("vertex")
+    rc = {"enabled": True, "effort": "high"}
+    native = vertex.build_extra_body(model="google/gemini-3.8-flash", base_url=_VERTEX_NATIVE, reasoning_config=rc)
+    assert native["thinking_config"] == {"includeThoughts": True, "thinkingLevel": "high"}
+    assert "extra_body" not in native
+    compat = vertex.build_extra_body(model="google/gemini-3.8-flash", base_url=_VERTEX_OPENAPI, reasoning_config=rc)
+    assert compat == {"extra_body": {"google": {"thinking_config": {"include_thoughts": True, "thinking_level": "high"}}}}
+    assert vertex.implicit_max_output_tokens(base_url=_VERTEX_NATIVE) == GEMINI_DEFAULT_MAX_OUTPUT_TOKENS
+    assert vertex.implicit_max_output_tokens(base_url=_VERTEX_OPENAPI) is None
