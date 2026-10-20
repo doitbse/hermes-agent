@@ -102,7 +102,7 @@ def test_gateway_backed_cli_resolves_vertex_route_without_minting(monkeypatch, t
     assert mints == [], "the CLI process minted a Vertex token the gateway mints again"
     assert shell.provider == "vertex"
     assert shell.base_url == (
-        "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/sa-proj/locations/us-central1/endpoints/openapi")
+        "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/sa-proj/locations/us-central1/publishers/google")
     assert callable(shell.api_key)
     # A caller that really sends from this process still gets a token, minted once and reused.
     assert shell.api_key() == shell.api_key() == "ya29.minted-1"
@@ -150,3 +150,22 @@ def test_vertex_profile_native_base_sends_native_thinking_config_and_output_rese
     assert compat == {"extra_body": {"google": {"thinking_config": {"include_thoughts": True, "thinking_level": "high"}}}}
     assert vertex.implicit_max_output_tokens(base_url=_VERTEX_NATIVE) == GEMINI_DEFAULT_MAX_OUTPUT_TOKENS
     assert vertex.implicit_max_output_tokens(base_url=_VERTEX_OPENAPI) is None
+
+
+@pytest.mark.parametrize(("model", "stale_base", "native"), [
+    ("meta/llama-4-maverick", _VERTEX_NATIVE, False),     # Gemini-era base, non-Gemini override → OpenAI-compat
+    ("google/gemini-3.8-flash", _VERTEX_OPENAPI, True),   # OpenAI-compat base, Gemini override → native
+])
+def test_create_openai_client_rederives_vertex_base_for_the_current_model(model, stale_base, native):
+    from types import SimpleNamespace
+
+    from agent.agent_runtime_helpers import create_openai_client
+
+    agent = SimpleNamespace(provider="vertex", model=model, _client_log_context=lambda: "",
+                            _build_keepalive_http_client=lambda *_a, **_k: None)
+    client = create_openai_client(agent, {"api_key": "ya29.tok", "base_url": stale_base}, reason="t", shared=False)
+    if native:
+        assert type(client).__name__ in {"GeminiClient", "GeminiNativeClient"}
+        assert client.base_url.endswith("/publishers/google")
+    else:
+        assert str(client.base_url).rstrip("/").endswith("/endpoints/openapi")

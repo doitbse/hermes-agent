@@ -1532,6 +1532,15 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
     client_kwargs = dict(client_kwargs)
     if client_kwargs.get("base_url"):
         client_kwargs["base_url"] = _to_openai_base_url(client_kwargs["base_url"])
+    if agent.provider == "vertex":
+        # A model override (Gemini vs. a non-Gemini Model Garden slug) can disagree with the base_url
+        # this client_kwargs snapshot was built with (switch_model, fallback restore). Re-derive it for
+        # the CURRENT model so VertexProfile.create_client (native on ``…/publishers/google``) and the
+        # OpenAI-compat fallback (``…/endpoints/openapi``) build the client that will serve the request.
+        from agent.vertex_adapter import vertex_base_url_for_model
+        client_kwargs["base_url"] = vertex_base_url_for_model(
+            str(client_kwargs.get("base_url", "") or ""), getattr(agent, "model", None)
+        )
     try:
         from providers import get_provider_profile
 
