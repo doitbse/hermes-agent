@@ -85,15 +85,18 @@ def thinking_requests_output_headroom(thinking_config: Any) -> bool:
     return bool(normalized) and not (isinstance(budget, int) and budget <= 0 and not has_level)
 
 
-def effective_gemini_max_output_tokens(max_tokens: Optional[int], thinking_config: Any) -> int:
+def effective_gemini_max_output_tokens(max_tokens: Optional[int], thinking_config: Any, model: str = "") -> int:
     """Native ``maxOutputTokens``: an omitted/invalid cap becomes the published ceiling (Gemini
     truncates on its low internal default); an explicit cap is raised to the ceiling when
-    thinking is enabled so thoughts don't starve the answer."""
+    thinking is enabled so thoughts don't starve the answer. Gemini 3+ always thinks, so a
+    request with no thinking_config at all is treated as thinking: a small aux cap (100) is
+    otherwise spent entirely on thoughts and the answer comes back empty."""
     try:
         requested = int(max_tokens)
     except (TypeError, ValueError):
         requested = 0
-    if requested <= 0 or thinking_requests_output_headroom(thinking_config):
+    always_thinks = not normalize_gemini_thinking_config(thinking_config) and gemini_version(model) >= (3, 0)
+    if requested <= 0 or always_thinks or thinking_requests_output_headroom(thinking_config):
         return max(requested, GEMINI_DEFAULT_MAX_OUTPUT_TOKENS)
     return requested
 
