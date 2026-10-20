@@ -4646,8 +4646,8 @@ def _build_bedrock_client(provider: str, model: Optional[str], *, raw_codex: boo
 
 
 def _build_vertex_client(provider: str, model: Optional[str]) -> tuple[Optional[Any], Optional[str]]:
-    """Google Vertex AI: Claude → AnthropicVertex SDK (Anthropic Messages); Gemini → the
-    OpenAI-compatible endpoint with an OAuth2 bearer (standard OpenAI client)."""
+    """Google Vertex AI: Claude → AnthropicVertex SDK (Anthropic Messages); Gemini → native
+    ``generateContent`` (GeminiNativeClient) with an OAuth2 bearer; anything else → OpenAI-compat."""
     # Vertex Model Garden hosts multiple publisher families through one
     # provider name: Google's Gemini via the OpenAI-compat aggregator,
     # Anthropic's Claude via native Messages at ``publishers/anthropic/
@@ -4724,9 +4724,9 @@ def _build_vertex_client(provider: str, model: Optional[str]) -> tuple[Optional[
         return client, final_model
 
     # Gemini on Vertex (default when no explicit model, or a ``google/...``
-    # slug) — OpenAI-compat aggregator with an OAuth2 bearer, not a static key.
+    # slug) — native generateContent with an OAuth2 bearer, not a static key.
     try:
-        from agent.vertex_adapter import get_vertex_config, has_vertex_credentials
+        from agent.vertex_adapter import get_vertex_config, has_vertex_credentials, vertex_base_url_for_model
     except ImportError:
         logger.warning("resolve_provider_client: vertex requested but google-auth not installed")
         return None, None
@@ -4738,6 +4738,19 @@ def _build_vertex_client(provider: str, model: Optional[str]) -> tuple[Optional[
         logger.warning("resolve_provider_client: vertex requested but could not mint token / resolve project")
         return None, None
     final_model = _normalize_resolved_model(model or "google/gemini-3-flash-preview", provider)
+    base_url = vertex_base_url_for_model(base_url, final_model)
+    # The vertex profile supplies the native client on a ``…/publishers/google`` (Gemini) base; None on
+    # ``…/endpoints/openapi`` (other Model Garden slugs), which keeps the OpenAI client below.
+    from providers import get_provider_profile
+    profile = get_provider_profile("vertex")
+    try:
+        native = profile.create_client(api_key=token, base_url=base_url, auxiliary_chain=True) if profile else None
+    except Exception as exc:
+        logger.warning("resolve_provider_client: cannot create Vertex Gemini native client: %s", exc)
+        return None, None
+    if native is not None:
+        logger.debug("resolve_provider_client: vertex gemini native (%s)", final_model)
+        return native, final_model
     try:
         # Aliased import: a bare `from openai import OpenAI` would shadow the module-level lazy proxy.
         from openai import OpenAI as _VertexOpenAI

@@ -22,12 +22,24 @@ _API_VERSION_SEGMENT = re.compile(r"^v\d+(?:alpha|beta)?\d*$", re.IGNORECASE)
 
 
 def is_vertex_express_base_url(base_url: str) -> bool:
-    """An aiplatform host speaking the native API with an API key: the bare express surface, or its
-    ``…/projects/{p}/locations/{l}`` form, which reaches models served only in ``global`` (Gemini 4).
-    The OAuth Vertex provider's ``…/endpoints/openapi`` base is OpenAI-compatible and must stay off
-    the native adapter."""
+    """An aiplatform host speaking the native API: the bare express surface, or its
+    ``…/projects/{p}/locations/{l}`` form (express keys reaching ``global``-only models such as
+    Gemini 4, and the OAuth Vertex provider's ``…/publishers/google`` base). An explicit
+    ``…/endpoints/openapi`` base is OpenAI-compatible and must stay off the native adapter."""
     normalized = str(base_url or "").strip().lower()
     return "aiplatform.googleapis.com" in normalized and "/endpoints/" not in normalized
+
+
+def uses_vertex_oauth_bearer(base_url: str, api_key: str) -> bool:
+    """True when the credential is a Google OAuth2 access token (Vertex provider), sent as
+    ``Authorization: Bearer``. A ``/projects/`` aiplatform base alone is not proof: express keys
+    (``AIza``/``AQ.``) use that form too and Vertex rejects them as bearers."""
+    key = str(api_key or "").strip()
+    if key.startswith("ya29."):
+        return True
+    normalized = str(base_url or "").strip().lower()
+    return ("aiplatform.googleapis.com" in normalized and "/projects/" in normalized
+            and not key.startswith(("AIza", "AQ.")))
 
 
 def normalize_gemini_base_url(base_url: Optional[str]) -> str:

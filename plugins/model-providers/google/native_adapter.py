@@ -36,6 +36,7 @@ from agent.gemini_urls import (
     is_native_gemini_base_url,
     is_vertex_express_base_url,
     normalize_gemini_base_url,
+    uses_vertex_oauth_bearer,
 )
 from agent.bounded_response import read_streaming_error_body
 from agent.retry_utils import parse_retry_after_seconds
@@ -804,6 +805,8 @@ class GeminiNativeClient:
         self.close()
 
     def _auth_headers(self) -> dict[str, str]:
+        if uses_vertex_oauth_bearer(self.base_url, self.api_key):
+            return {"Authorization": f"Bearer {self.api_key}"}
         return {"x-goog-api-key": self.api_key}
 
     def _headers(self) -> dict[str, str]:
@@ -811,7 +814,8 @@ class GeminiNativeClient:
                 "User-Agent": f"{_api_client()} (gemini-native)", "X-Goog-Api-Client": _api_client(), **self._default_headers}
 
     def _http_error(self, response: httpx.Response, body_text: Optional[str] = None) -> GeminiAPIError:
-        return gemini_http_error(response, body_text=body_text, api_key=self.api_key, base_url=self.base_url)
+        return gemini_http_error(response, body_text=body_text, api_key=self.api_key, base_url=self.base_url,
+                                 key_guidance=not uses_vertex_oauth_bearer(self.base_url, self.api_key))
 
     @staticmethod
     def _advance_stream_iterator(iterator: Iterator[_GeminiStreamChunk]) -> tuple[bool, Optional[_GeminiStreamChunk]]:
