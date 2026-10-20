@@ -9,6 +9,7 @@ caller-owned usage receipts of attempts (and probe replies) the loop never recei
 
 import contextlib
 import logging
+import os
 import time
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -415,6 +416,16 @@ class StreamingWaitMonitor:
         logger.info("Computer slept for %.0fs during a model request; the stall timer skips that time.", slept)
         self.agent._touch_activity(f"resumed after the computer slept for {int(slept)}s")
 
+    def _effective_stale_timeout(self) -> float:
+        """The first-chunk deadline until the first real chunk lands, then the stale timeout.
+        The unmask probe suspends the stale check (infinite timeout); no chunks arrive during it."""
+        if getattr(self, "_probe_in_flight", False):
+            return self._stream_stale_timeout
+        diag = getattr(getattr(self, "clients", None), "diag", None)
+        if isinstance(diag, dict) and diag.get("first_chunk_at"):
+            return self._stream_stale_timeout
+        return getattr(self, "_first_chunk_stale_timeout", None) or self._stream_stale_timeout
+
     def _heartbeat(self, waiting_secs: int) -> None:
         """Gateway inactivity heartbeat: the start-to-first-chunk gap (thinking,
         local prefill) can exceed the gateway timeout. Withheld for a wedged inline call."""
@@ -423,7 +434,7 @@ class StreamingWaitMonitor:
         if waiting_secs >= 60.0:
             # No chunks for 60s+: say WHAT the wait is and WHEN recovery kicks in —
             # once per silence, not every heartbeat (#92550).
-            stale = self._stream_stale_timeout
+            stale = self._effective_stale_timeout()
             watchdog = ("stream stale", stale - waiting_secs) if stale is not None and stale != float("inf") else None
             diag = getattr(getattr(self, "clients", None), "diag", None)
             phase = "post_chunk" if isinstance(diag, dict) and diag.get("first_chunk_at") else "first_chunk"
@@ -526,10 +537,11 @@ class StreamingWaitMonitor:
                 self._mon.last_heartbeat = _hb_now
                 self._heartbeat(int(_hb_now - self.last_chunk_time["t"]))
             _stale_elapsed = time.time() - self.last_chunk_time["t"]
-            if _stale_elapsed > self._stream_stale_timeout:
+            _effective_stale_timeout = self._effective_stale_timeout()
+            if _stale_elapsed > _effective_stale_timeout:
                 self._mon.wait_notice_started_ts = None  # Reconnect status has its own owner.
                 self._mon.wait_notice.reset()
-                self._kill_stale_stream(_stale_elapsed)
+                self._kill_stale_stream(_stale_elapsed, threshold=_effective_stale_timeout)
             self._check_stream_lifetime()
             if self.agent._interrupt_requested:
                 self._abort_for_interrupt(_stale_elapsed)
@@ -549,8 +561,27 @@ class StreamingWaitMonitor:
             self._stream_stale_timeout = _cch()._local_stream_stale_timeout_default()
             logger.debug("Local provider detected (%s) — stale stream timeout set to %.0fs",
                 self.agent.base_url, self._stream_stale_timeout)
-            return
-        self._stream_stale_timeout = _cch()._cloud_stale_timeout_for(self.agent, self.api_kwargs)
+        else:
+            self._stream_stale_timeout = _cch()._cloud_stale_timeout_for(self.agent, self.api_kwargs)
+        self._resolve_first_chunk_timeout()
+
+    def _resolve_first_chunk_timeout(self) -> None:
+        """Set ``_first_chunk_stale_timeout``, the stale threshold before the first chunk.
+        HERMES_STREAM_FIRST_CHUNK_TIMEOUT wins; otherwise a cloud Gemini request streaming
+        thoughts gets 90s (it emits early, so silence means a dead connection) unless the
+        operator pinned a stale timeout. Never exceeds the post-chunk stale timeout."""
+        h = _cch()
+        stale = self._stream_stale_timeout
+        agent = self.agent
+        if "HERMES_STREAM_FIRST_CHUNK_TIMEOUT" in os.environ:
+            self._first_chunk_stale_timeout = min(h.env_float("HERMES_STREAM_FIRST_CHUNK_TIMEOUT", 90.0), stale)
+        elif (not (agent.base_url and h.is_local_endpoint(agent.base_url))
+              and h.get_provider_stale_timeout(agent.provider, agent.model) is None
+              and "HERMES_STREAM_STALE_TIMEOUT" not in os.environ
+              and h._request_streams_gemini_thoughts(self.api_kwargs)):
+            self._first_chunk_stale_timeout = min(90.0, stale)
+        else:
+            self._first_chunk_stale_timeout = stale
 
     def _cancel_current_stream_attempt(self, reason: str) -> None:
         with self.stream_attempt_lock:
@@ -602,7 +633,7 @@ class StreamingWaitMonitor:
             self._stale_counted_attempts.add(attempt)
             _cch()._bump_stale_streak(self.agent)
 
-    def _kill_stale_stream(self, elapsed: float) -> None:
+    def _kill_stale_stream(self, elapsed: float, threshold: float | None = None) -> None:
         """SSE pings but no chunks: cancel the attempt and abort the request-local
         client so the retry loop opens a fresh one. The shared client is never
         closed from this (stranger) thread — earlier stale-killed workers may
@@ -611,7 +642,8 @@ class StreamingWaitMonitor:
         _est_ctx = _cch().estimate_request_context_tokens(self.api_kwargs)
         logger.warning(
             "Stream stale for %.0fs (threshold %.0fs) — no chunks received. model=%s context=~%s tokens. Killing connection.",
-            elapsed, self._stream_stale_timeout, self.api_kwargs.get("model", "unknown"), f"{_est_ctx:,}",
+            elapsed, threshold if threshold is not None else self._stream_stale_timeout,
+            self.api_kwargs.get("model", "unknown"), f"{_est_ctx:,}",
         )
         self.agent._buffer_diagnostic_status(
             f"⚠️ No response from provider for {int(elapsed)}s (model: {self.api_kwargs.get('model', 'unknown')}, "

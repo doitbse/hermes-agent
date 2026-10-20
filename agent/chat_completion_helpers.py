@@ -693,6 +693,19 @@ def _cloud_stale_timeout_for(agent, api_kwargs: dict) -> float:
     return timeout if explicit_env else cap_to_run_budget(agent, timeout)
 
 
+def _request_streams_gemini_thoughts(api_kwargs: dict) -> bool:
+    """True when the request asks Gemini to stream thought summaries (native ``thinking_config``
+    or the OpenAI-compat ``extra_body.google`` form). Such streams emit their first chunk early,
+    so a silent connection is dead long before the context-scaled stale timeout fires."""
+    extra = api_kwargs.get("extra_body") or {}
+    candidates = (
+        (extra.get("thinking_config") or {}).get("includeThoughts"),
+        (((extra.get("extra_body") or {}).get("google") or {}).get("thinking_config") or {}).get("include_thoughts"),
+        ((extra.get("google") or {}).get("thinking_config") or {}).get("include_thoughts"),
+    )
+    return any(value is True for value in candidates)
+
+
 def _bedrock_reasoning_stale_floor(model_id: object) -> float | None:
     """Map a Bedrock inference-profile id to its reasoning stale-timeout floor.
 
@@ -2649,6 +2662,8 @@ class _StreamingCall(StreamingWaitMonitor):
         # Shared by the socket read timeout (``_stream_timeouts``) and the stale
         # detector (``_resolve_stale_timeout``); None until resolved.
         self._stream_stale_timeout = None
+        # Pre-first-chunk deadline (<= the stale timeout); None until resolved.
+        self._first_chunk_stale_timeout = None
         self.stream_attempt_lock = threading.Lock()
         self.stream_attempt_state: dict[str, Any] = {"current": 0, "cancelled": set(), "discarded_chunks": 0, "discarded_bytes": 0}
         self._stale_counted_attempts: set[int] = set()  # breaker counts each attempt once
