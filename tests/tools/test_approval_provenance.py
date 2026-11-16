@@ -157,8 +157,8 @@ def test_an_entry_removed_between_the_save_and_the_reread_stops_covering(monkeyp
     assert approval_module._permanent_baseline_by_home[""] == {WRITABLE}
 
 
-def test_always_on_a_managed_install_keeps_covering_until_exit(monkeypatch):
-    """A managed install's save_config refuses without raising: the grant is not on disk, and the
+def test_always_on_a_managed_install_keeps_covering(monkeypatch):
+    """A managed install's config.yaml is never written: the grant goes to state.db, and the
     next check must not read that as the operator removing it. Hand edits still apply."""
     from tools import terminal_tool
 

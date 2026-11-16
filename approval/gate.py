@@ -500,8 +500,10 @@ def _sync_permanent_from_disk(approved: set, key: str, on_disk: Optional[set] = 
     """Apply hand edits to ``command_allowlist`` made since the last sync. The gateway daemon
     outlives any one session, so an entry the operator removed must stop being honoured now, not
     at restart. Only the on-disk delta is applied: approvals this process made but could not save
-    survive. The config read is cached on the file signature; *on_disk* is a list the caller
-    already read. Callers hold ``_lock``."""
+    survive. The config read is cached on the file signature; on a managed install the
+    ``command_approvals`` rows in state.db are part of the on-disk set (cached on the stat
+    signature of state.db and its WAL), so deleting a row revokes live. *on_disk* is a set the
+    caller already read. Callers hold ``_lock``."""
     if on_disk is None:
         on_disk = _read_permanent_allowlist_logged(key)
     if on_disk is None:
@@ -601,8 +603,8 @@ def permanently_covers(pattern_keys: list[str]) -> bool:
 
 def save_permanent_grants(pattern_keys: list[str]) -> bool:
     """Write *pattern_keys* to the active profile's ``command_allowlist`` and only then let them
-    govern. False (nothing activated) when the write failed or a managed install refuses config
-    writes, so a caller never reports a rule saved that the next check would not find on disk."""
+    govern (a managed install writes state.db instead). False (nothing activated) when the write
+    failed, so a caller never reports a rule saved that the next check would not find on disk."""
     return save_permanent_allowlist(set(pattern_keys), require_written=True)
 
 
@@ -630,8 +632,8 @@ def _persist_choice(session_key: str, choice: str, keys: list[str]) -> None:
 
     ``always`` writes only the profile's permanent allowlist, never a session grant as well: a
     shadow session grant would keep the pattern approved in this chat after the operator removes
-    the ``command_allowlist`` entry. The in-memory permanent set still covers a save that failed
-    or was refused (managed install): such a grant stays out of the baseline, so the next check
+    the ``command_allowlist`` entry. The in-memory permanent set still covers a save that
+    failed: such a grant stays out of the baseline, so the next check
     does not mistake it for an operator removal. A separate, earlier ``session`` answer is its
     own grant and is left alone."""
     for key in keys:
@@ -688,6 +690,22 @@ _permanent_read_failure: dict[str, str] = {}
 
 
 def _read_permanent_allowlist() -> set:
+    """The active profile's permanent allowlist. Unmanaged: ``command_allowlist`` from config.yaml.
+    Managed (config.yaml owned by the package manager): that list unioned with the runtime grants
+    in ``state.db``'s ``command_approvals`` table (see :func:`_read_managed_approvals`)."""
+    return _read_config_allowlist() | _managed_grants()
+
+
+def _managed_grants() -> set:
+    """The state.db half of the allowlist: empty on an unmanaged install, and in a bypass worker
+    (safe mode, ``--ignore-user-config``), which never follows the profile's live approvals."""
+    policy = _current_policy()
+    if not _hermes_config.is_managed() or (policy is not None and policy.ignore_user_config):
+        return set()
+    return _read_managed_approvals()
+
+
+def _read_config_allowlist() -> set:
     """``command_allowlist`` of the active profile's config as a set (empty on a malformed value).
     In an ordinary managed worker an unreadable live file raises; callers keep their state."""
     config = _worker_live_config()
@@ -697,8 +715,85 @@ def _read_permanent_allowlist() -> set:
     return allowlist_of(config)
 
 
-# What ``command_allowlist`` held the last time this process synchronised with the
-# file, per profile home ("" = the unscoped launch profile). Everything in the
+# --- Managed-mode grant store (state.db ``command_approvals``) -------------------------------------------------------
+# On a managed install config.yaml is declaratively owned and save_config() refuses to write, so
+# "always" grants live in the profile's state.db instead. Reads run on every approval check, so
+# they are cached on the stat signature of state.db and its WAL (a delete from another process
+# changes one of them); a mere read never creates state.db or the table.
+
+_MANAGED_APPROVALS_DDL = (
+    "CREATE TABLE IF NOT EXISTS command_approvals (pattern_key TEXT PRIMARY KEY, created_at REAL NOT NULL)"
+)
+_managed_approvals_cache: dict[str, tuple[tuple, frozenset]] = {}
+
+
+def _managed_approvals_db_path():
+    from hermes_constants import get_hermes_home
+    return get_hermes_home() / "state.db"
+
+
+def _stat_signature(path) -> tuple | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _read_managed_approvals() -> set:
+    """``pattern_key`` rows of ``command_approvals`` in the active profile's state.db, opened
+    read-only. Empty when state.db or the table does not exist yet."""
+    import sqlite3
+    from hermes_cli.sqlite_safe_read import connect_tracked
+    path = _managed_approvals_db_path()
+    db_sig = _stat_signature(path)
+    if db_sig is None:
+        return set()
+    signature = (db_sig, _stat_signature(f"{path}-wal"))
+    cache_key = os.fspath(path)
+    cached = _managed_approvals_cache.get(cache_key)
+    if cached is not None and cached[0] == signature:
+        return set(cached[1])
+    # Tracked: a raw fd on the live state.db would drop the gateway's POSIX locks on close (HX015).
+    conn = connect_tracked(f"{path.resolve().as_uri()}?mode=ro", tracking_path=path, uri=True, timeout=5.0)
+    try:
+        rows = conn.execute("SELECT pattern_key FROM command_approvals").fetchall()
+    except sqlite3.OperationalError as e:
+        if "no such table" not in str(e):
+            raise
+        rows = []
+    finally:
+        conn.close()
+    result = frozenset(row[0] for row in rows if isinstance(row[0], str))
+    _managed_approvals_cache[cache_key] = (signature, result)
+    return set(result)
+
+
+def _write_managed_approvals(grants: Iterable[str]) -> None:
+    """Record *grants* in the active profile's state.db (creating it and the table if needed)."""
+    import time
+    from hermes_cli.sqlite_safe_read import connect_tracked
+    grants = sorted(set(grants))
+    if not grants:
+        return
+    path = _managed_approvals_db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = connect_tracked(path, tracking_path=path, timeout=5.0)
+    try:
+        with conn:
+            conn.execute(_MANAGED_APPROVALS_DDL)
+            now = time.time()
+            conn.executemany(
+                "INSERT OR IGNORE INTO command_approvals (pattern_key, created_at) VALUES (?, ?)",
+                [(grant, now) for grant in grants],
+            )
+    finally:
+        conn.close()
+    _managed_approvals_cache.pop(os.fspath(path), None)
+
+
+# What ``command_allowlist`` (managed: plus state.db ``command_approvals``) held the last
+# time this process synchronised with disk, per profile home ("" = the unscoped launch profile). Everything in the
 # governing permanent set beyond it is an approval THIS process made, and is the
 # only thing a save is entitled to add: the difference separates "the operator
 # granted this here" from "this was on disk when we started, and may since have
@@ -746,9 +841,8 @@ def save_permanent_allowlist(patterns: set, *, require_written: bool = False) ->
     entries by editing ``command_allowlist`` in config.yaml.
 
     After a write, the file is re-read and is authoritative: an entry removed between the write
-    and that read stops being honoured. A grant whose write failed or was refused (a managed
-    install's ``save_config`` prints an error and returns) stays in memory only, outside the
-    baseline, so the next check keeps honouring it instead of reading it as a removal.
+    and that read stops being honoured. A grant whose write failed stays in memory only,
+    outside the baseline, so the next check keeps honouring it instead of reading it as a removal.
 
     ``require_written`` is for a rule saved on purpose outside a live answer (an expired prompt's
     rule): every key in *patterns* is written even if an earlier sync had it, none governs before
@@ -757,6 +851,9 @@ def save_permanent_allowlist(patterns: set, *, require_written: bool = False) ->
     grant the next check would honour.
     The whole read-merge-write-reread runs under ``_allowlist_write_lock``, so a live **Always**
     and such a save cannot drop each other's entry; ``_lock`` is never held across that disk I/O.
+    Managed install: config.yaml is never written. New grants not already in
+    ``command_allowlist`` go to state.db's ``command_approvals`` table instead
+    (delete a row there to revoke); the governing set becomes config ∪ state.db.
     """
     saved = False
     grants = set(patterns)
@@ -767,7 +864,7 @@ def save_permanent_allowlist(patterns: set, *, require_written: bool = False) ->
             config = _hermes_config.load_config()
             # A frozen worker's load_config() is its creation snapshot; the list comes from the live file.
             live = _worker_live_config()
-            on_disk = allowlist_of(live if live is not None else config)
+            on_disk = allowlist_of(live if live is not None else config) | _managed_grants()
             with _lock:
                 governing, key = _governing_set()
                 if not require_written:
@@ -777,13 +874,8 @@ def save_permanent_allowlist(patterns: set, *, require_written: bool = False) ->
                     governing.update(grants)
             if not grants - on_disk:
                 return True
-            if _hermes_config.is_managed():  # save_config would refuse (print, return); keep the grants out of the baseline
-                if not require_written:
-                    with _lock:
-                        _unsaved_permanent_by_home.setdefault(key, set()).update(grants)
-                logger.warning("Allowlist not saved: this install's configuration is managed%s.",
-                               "" if require_written else "; the approval lasts until this process exits")
-                return False
+            if _hermes_config.is_managed():  # save_config would refuse: the grants go to state.db
+                return _save_managed_grants(governing, key, grants, on_disk, require_written)
             merged = on_disk | grants
             raw_prior = (live if live is not None else config).get("command_allowlist", _ABSENT)
             prior = deepcopy(raw_prior) if raw_prior is not _ABSENT else _ABSENT  # a copied sentinel reads as a value
@@ -838,6 +930,27 @@ def save_permanent_allowlist(patterns: set, *, require_written: bool = False) ->
         logger.warning("Could not save allowlist: %s", e)
         return False
     return True
+
+
+def _save_managed_grants(governing: set, key: str, grants: set, on_disk: set, require_written: bool) -> bool:
+    """Managed-mode half of :func:`save_permanent_allowlist`: persist *grants* to state.db, then let
+    the re-read decide as the config half does. Callers hold ``_allowlist_write_lock``, not ``_lock``."""
+    _write_managed_approvals(grants - on_disk)
+    policy = _current_policy()
+    if policy is not None and policy.ignore_user_config:
+        with _lock:
+            governing.update(grants)
+        return True  # bypass worker: its frozen snapshot, which excludes state.db, stays the baseline
+    written = _read_permanent_allowlist()
+    with _lock:
+        if require_written and not grants <= written:
+            return False
+        merged = on_disk | grants
+        _unsaved_permanent_by_home.get(key, set()).difference_update(merged)
+        _permanent_baseline_by_home[key] = merged
+        governing.update(grants)
+        _sync_permanent_from_disk(governing, key, written)
+        return grants <= written
 
 
 # --- Bypass check (yolo / mode=off) ---------------------------------------------------------------------------------
