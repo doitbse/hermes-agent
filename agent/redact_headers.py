@@ -75,40 +75,6 @@ def _reference_at(text: str, pos: int) -> bool:
     return m is not None and _is_reference(m) and (m.end() == len(text) or text[m.end()] in " \t\r\n\"'")
 
 
-# Authorization / Proxy-Authorization, any scheme or bare credential; header
-# name and scheme word preserved. The credential class excludes quotes: pulling
-# a closing quote into the mask turns value corruption into SYNTAX corruption
-# (unterminated quote → shell EOF / SyntaxError). A scheme word with no token after it
-# (``"authorization: bearer "``, ``(Authorization: Basic)``) is not a credential: the optional
-# scheme group backs off and would otherwise mask the scheme word itself (#142574).
-# The scheme may open a JS template literal (`` `Bearer ${KEY}` ``), or the backtick
-# would become the masked "credential" and take the scheme word with it (#133402). A
-# regex whitespace class right after the colon is this pattern's own source, not a header.
-_AUTH_SCHEME_WORD = r"(?:bearer|basic|bot|token|digest|negotiate|ntlm|oauth)(?=[`)\],.;:!?]*(?:[\s\"']|$))"
-_AUTH_HEADER_RE = re.compile(
-    rf"((?:Proxy-)?Authorization:\s*)(?!\\s[*+?])(`?[A-Za-z][\w.+-]*\s+)?(?!{_AUTH_SCHEME_WORD})([^\s\"']+)",
-    re.IGNORECASE)
-
-# Gate for _AUTH_HEADER_RE: the header-name substring in ANY casing. A mixed-case
-# name (aUtHoRiZaTiOn) contains neither the all-lower nor the all-upper run, so
-# plain substring checks would never reach the IGNORECASE regex (issue #108807).
-_AUTH_GATE_RE = re.compile(r"uthorization", re.IGNORECASE)
-
-
-def redact_authorization_headers(text: str, mask) -> str:
-    """Mask Authorization credentials with ``mask``; references and placeholders stay."""
-    if not _AUTH_GATE_RE.search(text):  # cheapest gate over every casing
-        return text
-
-    def sub(m: re.Match) -> str:
-        # The value class stops at a space, so ``$(gh auth token)`` is judged on the whole text.
-        if is_reference_value(m.group(3)) or (m.group(3).startswith("$(") and _reference_at(text, m.start(3))):
-            return m.group(0)
-        return m.group(1) + (m.group(2) or "") + mask(m.group(3))
-
-    return _AUTH_HEADER_RE.sub(sub, text)
-
-
 # NOTE(perf): value loops here and in agent/redact.py are possessive where what follows cannot start inside a
 # value: ``re`` otherwise stores 100 to 300 bytes per character of a long one, for the same match.
 # API-key style headers (single opaque value, no scheme word): non-vendor-prefix
