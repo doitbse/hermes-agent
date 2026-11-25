@@ -1720,6 +1720,7 @@ def build_api_messages(
         api_msg.pop("_length_continuation_nudge", None)
         if idx > root and msg.get("role") == "user" and _str_attr(agent, "api_mode") == "codex_responses":
             api_msg["_turn_continuation"] = True
+        api_msg.pop("_length_continuation_invisible_stub", None)
         # Strip Codex Responses fields (call_id, response_item_id): strict providers
         # reject unknown fields. New dicts keep the internal list intact for Codex.
         project_tool_calls(agent, api_msg)
