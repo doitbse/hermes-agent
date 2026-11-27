@@ -1777,6 +1777,17 @@ def _lazy_attr(obj: Any, name: str, factory: Callable[[], Any]) -> Any:
 _strip_media_directives = _strip_media_tag_directives
 
 
+
+async def ainvoke_platform_hook(hook_name: str, **kwargs: Any) -> list[Any]:
+    """Fire a platform plugin hook (``platform_connected``, ``platform_inbound_event``) from an adapter's
+    event loop without loading plugins on it: a hook nothing can consume is skipped on the loop, an
+    undecided one is resolved by ``has_hook`` (which may discover) in a thread."""
+    from hermes_cli.lifecycle import ainvoke_hook, has_hook, hook_known_unused
+    if hook_known_unused(hook_name) or not await asyncio.to_thread(has_hook, hook_name):
+        return []
+    return await ainvoke_hook(hook_name, **kwargs)
+
+
 class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     """Base class for platform adapters: connect/auth, receive, send, handle media."""
 
@@ -3808,7 +3819,27 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             self._session_tasks.pop(session_key, None)
             self._release_session_guard(session_key, guard=guard)
             return False
+        event._session_task = task
         return True
+
+    def has_active_session(self, chat_id: str, thread_id: Optional[str] = None) -> bool:
+        """True if an unfinished session task exists for chat_id (and thread_id when given)."""
+        tasks = getattr(self, "_session_tasks", None)
+        if not isinstance(tasks, dict):
+            return False
+        cid = str(chat_id or "")
+        tid = str(thread_id or "")
+        if not cid:
+            return False
+        for sk, task in list(tasks.items()):
+            if isinstance(task, asyncio.Task) and not task.done():
+                ssk = str(sk)
+                if tid:
+                    if cid in ssk and tid in ssk:
+                        return True
+                elif ssk.endswith(f":{cid}") or cid in ssk:
+                    return True
+        return False
 
     def _track_session_task(self, session_key: str, task: Any) -> bool:
         """Record ``task`` as the session owner and track it for shutdown; False when
