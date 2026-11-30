@@ -61,7 +61,7 @@ from gateway.platforms.base import (
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 
 try:  # sibling modules; support both package and flat plugin-dir import
-    from .block_kit import heading_marks, link_mrkdwn, plan_messages, render_block_batches, sanitize_blocks
+    from .block_kit import _INLINE_CODE_RE, heading_marks, link_mrkdwn, mrkdwn_code_span, plan_messages, render_block_batches, sanitize_blocks
     from .adapter_slash_lane import SlashHandoffLanes
     from .adapter_slash_payload import slash_command_text, slash_thread_id
     from .adapter_reactions_context import slack_reactions_marker
@@ -77,7 +77,7 @@ except ImportError:  # pragma: no cover - plugin loaded outside package context
     from adapter_forwarded import (  # type: ignore
         append_forwards, files_with_forwarded, is_forward, own_bot_ids, shared_message_sections,
         slack_file_marker as _slack_file_marker)
-    from block_kit import heading_marks, link_mrkdwn, plan_messages, render_block_batches, sanitize_blocks  # type: ignore
+    from block_kit import _INLINE_CODE_RE, heading_marks, link_mrkdwn, mrkdwn_code_span, plan_messages, render_block_batches, sanitize_blocks  # type: ignore
     from adapter_slash_lane import SlashHandoffLanes  # type: ignore
     from adapter_slash_payload import slash_command_text, slash_thread_id  # type: ignore
     from adapter_reactions_context import slack_reactions_marker  # type: ignore
@@ -229,8 +229,12 @@ _BR_TAG_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
 
 def _br_outside_code(text: str, repl: str) -> str:
     """Replace ``<br>`` tags with ``repl`` everywhere except inside inline code spans."""
-    parts = re.split(r"(`[^`]+`)", text)
-    return "".join(p if i % 2 else _BR_TAG_RE.sub(repl, p) for i, p in enumerate(parts))
+    out, pos = [], 0
+    for m in _INLINE_CODE_RE.finditer(text):
+        out += [_BR_TAG_RE.sub(repl, text[pos:m.start()]), m.group(0)]
+        pos = m.end()
+    out.append(_BR_TAG_RE.sub(repl, text[pos:]))
+    return "".join(out)
 
 
 def _wrap_markdown_tables(text: str) -> str:
@@ -3124,9 +3128,19 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             # Slack renders the language tag literally, so drop it — only for a line-start
             # fence; a mid-line ``` is real content.
             block = m.group(0)
+            # A one-line space-padded ``` span holding backticks is inline code, not a fence.
+            code = _INLINE_CODE_RE.fullmatch(block)
+            if code and code.group(2)[:1] == code.group(2)[-1:] == " " and "`" in code.group(2):
+                return _ph(mrkdwn_code_span(code))
             if m.start() == 0 or m.string[m.start() - 1] == "\n":
                 block = re.sub(r"\A```[^\s`]+[ \t]*(\r?\n)", r"```\1", block)
             return _ph(block)
+
+        def _protect_code(m):
+            # A single-backtick code-wrapped link/autolink is unwrapped so it stays clickable.
+            if len(m.group(1)) == 1 and re.fullmatch(r"<https?://[^>\n]+>|" + _LINK_LABEL + r"\([^()\s]+(?:\([^()]*\)[^()\s]*)*\)", m.group(2)):
+                return m.group(2)
+            return _ph(mrkdwn_code_span(m))
 
         def _convert_markdown_link(m):
             url = m.group(2).strip()
@@ -3160,7 +3174,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         passes = (
             (r"(```(?:[^\n]*\n)?[\s\S]*?```)", _protect_fence, 0),
             # Link labels allow two levels of balanced brackets (``[posts/[postId]/route.ts](url)``).
-            (r"(`[^`]+`)", lambda m: m.group(1)[1:-1] if re.fullmatch(r"<https?://[^>\n]+>|" + _LINK_LABEL + r"\([^()\s]+(?:\([^()]*\)[^()\s]*)*\)", m.group(1)[1:-1]) else _ph(m.group(0)), 0),
+            # Multi-backtick spans are one unit; splitting on inner backticks flips code parity.
+            (_INLINE_CODE_RE.pattern, _protect_code, 0),
             (r"(?<!!)" + _LINK_LABEL + r"\(([^()]*(?:\([^()]*\)[^()]*)*)\)", _convert_markdown_link, 0),
             (r"(<(?:[@#!]|(?:https?|mailto|tel):)[^>\n]+>)", lambda m: _ph(m.group(1)), 0),
             (r"^(>+\s)", lambda m: _ph(m.group(0)), re.MULTILINE),
