@@ -5869,3 +5869,102 @@ class TestNonConversationalSubtypeAllowlist:
         for event in events:
             accepted = await adapter._prefilter_inbound(event, None)
             assert accepted is not None and accepted[0]["channel"] == "C_FREE", event.get("subtype")
+
+
+class TestTypedCommandPrefix:
+    """``typed_command_prefix`` (extra / ``SLACK_TYPED_COMMAND_PREFIX``) replaces the ``!`` alias."""
+
+    @pytest.fixture(autouse=True)
+    def _no_prefix_env(self, monkeypatch):
+        monkeypatch.delenv("SLACK_TYPED_COMMAND_PREFIX", raising=False)
+
+    @staticmethod
+    def _adapter(extra=None):
+        a = SlackAdapter(PlatformConfig(enabled=True, token="***", extra=extra or {}))
+        a._app = MagicMock()
+        a._app.client = AsyncMock()
+        a._app.client.users_info = AsyncMock(return_value={
+            "user": {"is_bot": False, "profile": {"display_name": "Test User"}, "real_name": "Test User"}})
+        a._bot_user_id = "U_BOT"
+        a._running = True
+        a.handle_message = AsyncMock()
+        return a
+
+    @staticmethod
+    def _event(text, channel_type="im", channel="D123"):
+        return {"text": text, "user": "U_USER", "channel": channel, "channel_type": channel_type,
+                "ts": "1234567890.000001"}
+
+    @pytest.mark.parametrize("extra", [{}, {"typed_command_prefix": ""}, {"typed_command_prefix": "   "},
+                                       {"typed_command_prefix": None}])
+    def test_unset_or_blank_keeps_bang_default(self, extra):
+        assert self._adapter(extra).typed_command_prefix == "!"
+        assert SlackAdapter.typed_command_prefix == "!"
+
+    def test_extra_sets_stripped_instance_prefix(self):
+        a = self._adapter({"typed_command_prefix": "  !!  "})
+        assert a.typed_command_prefix == "!!"
+        assert SlackAdapter.typed_command_prefix == "!"
+
+    def test_env_sets_prefix(self, monkeypatch):
+        monkeypatch.setenv("SLACK_TYPED_COMMAND_PREFIX", " !! ")
+        assert self._adapter().typed_command_prefix == "!!"
+
+    def test_blank_env_falls_back_to_extra(self, monkeypatch):
+        monkeypatch.setenv("SLACK_TYPED_COMMAND_PREFIX", "  ")
+        assert self._adapter({"typed_command_prefix": ">>"}).typed_command_prefix == ">>"
+
+    @pytest.mark.parametrize("text,expected", [
+        ("!help", "/help"), ("!stop", "/stop"), ("!model gpt-5.4", "/model gpt-5.4"),
+        ("!nice work", "!nice work"), ("!", "!"), ("! help", "! help"), ("/help", "/help"),
+    ])
+    def test_rewrite_default_prefix_unchanged(self, text, expected):
+        assert _slack_mod._rewrite_known_bang_command(text) == expected
+        assert _slack_mod._rewrite_known_bang_command(text, "!") == expected
+
+    @pytest.mark.parametrize("text,expected", [
+        ("!!help", "/help"), ("!!stop", "/stop"), ("!!STOP", "/STOP"), ("!!queue a b", "/queue a b"),
+        ("!help", "!help"), ("!stop", "!stop"), ("!!", "!!"), ("!! help", "!! help"),
+        ("!!nice work", "!!nice work"), ("!!!help", "!!!help"),
+    ])
+    def test_rewrite_double_bang_prefix(self, text, expected):
+        assert _slack_mod._rewrite_known_bang_command(text, "!!") == expected
+
+    @pytest.mark.parametrize("prefix", ["", "/"])
+    def test_rewrite_empty_or_slash_prefix_is_noop(self, prefix):
+        assert _slack_mod._rewrite_known_bang_command("/help", prefix) == "/help"
+        assert _slack_mod._rewrite_known_bang_command("!help", prefix) == "!help"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("text,command", [("!!help", "help"), ("!!stop", "stop")])
+    async def test_double_bang_dispatches_command(self, text, command):
+        a = self._adapter({"typed_command_prefix": "!!"})
+        await a._handle_slack_message(self._event(text))
+        msg = a.handle_message.call_args[0][0]
+        assert msg.text == "/" + command
+        assert msg.message_type == MessageType.COMMAND
+        assert msg.get_command() == command
+
+    @pytest.mark.asyncio
+    async def test_env_prefix_dispatches_command(self, monkeypatch):
+        monkeypatch.setenv("SLACK_TYPED_COMMAND_PREFIX", "!!")
+        a = self._adapter()
+        await a._handle_slack_message(self._event("!!stop"))
+        assert a.handle_message.call_args[0][0].get_command() == "stop"
+
+    @pytest.mark.asyncio
+    async def test_double_bang_behind_mention_dispatches(self):
+        a = self._adapter({"typed_command_prefix": "!!"})
+        await a._handle_slack_message(self._event("<@U_BOT> !!status", channel_type="channel", channel="C123"))
+        msg = a.handle_message.call_args[0][0]
+        assert msg.text == "/status"
+        assert msg.message_type == MessageType.COMMAND
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("text", ["!help", "!stop", "!!", "!! help"])
+    async def test_double_bang_prefix_leaves_other_text_alone(self, text):
+        a = self._adapter({"typed_command_prefix": "!!"})
+        await a._handle_slack_message(self._event(text))
+        msg = a.handle_message.call_args[0][0]
+        assert msg.text == text
+        assert msg.message_type != MessageType.COMMAND

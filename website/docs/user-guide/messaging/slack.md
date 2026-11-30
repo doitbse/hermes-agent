@@ -328,6 +328,13 @@ render as interactive buttons. When buttons can't be delivered and
 Hermes falls back to a text prompt, the prompt instructs you to reply
 with `!approve` / `!deny` — the form that works inside threads.
 
+The prefix is configurable with `typed_command_prefix` (env:
+`SLACK_TYPED_COMMAND_PREFIX`); an unset or blank value keeps `!`. For
+example, `typed_command_prefix: "!!"` makes `!!stop` a command while
+`!stop` reaches the agent as plain text, and text prompts then ask for
+`!!approve` / `!!deny`. A prefix followed by a space (`!! stop`) is never
+a command.
+
 ### Slash replies are ephemeral
 
 Replies to a native slash command (e.g. `/status`, `/help`) are delivered
@@ -657,6 +664,12 @@ slack:
   # (reply_in_thread: false) channels are unaffected.
   # Opt-in; default off. Env: SLACK_THREAD_FOLLOWUP_SILENCE.
   thread_followup_silence: false
+
+  # Prefix typed in place of "/" for Hermes commands (Slack blocks native
+  # slash commands in threads). Only known commands are rewritten, so
+  # casual text starting with the prefix passes through. Blank or unset
+  # keeps the default. Env: SLACK_TYPED_COMMAND_PREFIX.
+  typed_command_prefix: "!"
 
   # Per-channel force-mention override — the opposite direction of
   # free_response_channels. Channels listed here ALWAYS require an

@@ -540,10 +540,14 @@ class GatewayInboundMixin(
             from tools.approval import has_blocking_approval
             if has_blocking_approval(_quick_key):
                 return None
-        # Accept bang-prefixed replies (`!always`, `!cancel`) verbatim: Slack/Matrix show the `!`
-        # prefix (typed `/` is blocked in Slack threads) and adapters only rewrite
-        # `!<known-command>` — confirm keywords aren't commands, so the `!` survives to here.
-        _norm_reply = (event.text or "").strip().lstrip("!/").lower()
+        # Accept prefixed replies (`!always`, `!cancel`) verbatim: Slack/Matrix show their typed
+        # prefix (typed `/` is blocked in Slack threads; configurable, e.g. `!!`) and adapters only
+        # rewrite `<prefix><known-command>` — confirm keywords aren't commands, so it survives here.
+        _reply = (event.text or "").strip()
+        _prefix = self._typed_command_prefix_for(event.source.platform)
+        if _prefix and _reply.startswith(_prefix):
+            _reply = _reply[len(_prefix):]
+        _norm_reply = _reply.lstrip("!/").lower()
         _confirm_choice = (
             self._SLASH_CONFIRM_CMD_CHOICES.get(event.get_command())
             or self._slash_confirm_text_choices().get(_norm_reply)

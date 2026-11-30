@@ -415,16 +415,19 @@ def _slack_mention_detection_text(event: dict) -> str:
     return (flat.strip() + "\n" + " ".join(extra)).strip() if extra else flat
 
 
-def _rewrite_known_bang_command(text: str) -> str:
-    """Rewrite a known leading ``!cmd`` to the gateway ``/cmd`` form."""
-    if not text.startswith("!"):
+def _rewrite_known_bang_command(text: str, prefix: str = "!") -> str:
+    """Rewrite a known leading ``<prefix>cmd`` to the gateway ``/cmd`` form."""
+    if not prefix or prefix == "/" or not text.startswith(prefix):
+        return text
+    rest = text[len(prefix):]
+    if not rest or rest[0].isspace():
         return text
     try:
         from hermes_cli.commands import is_gateway_known_command
-        first_token = text[1:].split(maxsplit=1)[0]
+        first_token = rest.split(maxsplit=1)[0]
         cmd_name = first_token.split("@", 1)[0].lower()
         if cmd_name and "/" not in cmd_name and is_gateway_known_command(cmd_name):
-            return "/" + text[1:]
+            return "/" + rest
     except Exception:  # pragma: no cover - defensive
         pass
     return text
@@ -1014,6 +1017,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
     supports_status_text = True
     splits_long_messages = True  # send() chunks via truncate_message(MAX_MESSAGE_LENGTH)
     # Slack rejects slash commands inside threads; "!" is rewritten to "/" for known commands.
+    # Default only: ``extra.typed_command_prefix`` / ``SLACK_TYPED_COMMAND_PREFIX`` override per instance.
     typed_command_prefix = "!"
     # ``reply_in_thread: false`` gives both a flat outbound reply and a whole-channel
     # session bucket, so a flat continuable cron continues on a plain reply.
@@ -1043,6 +1047,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
 
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform.SLACK)
+        self.typed_command_prefix = (
+            str(_extra_or_secret(config.extra, "typed_command_prefix", "SLACK_TYPED_COMMAND_PREFIX", "")).strip()
+            or type(self).typed_command_prefix)
         self._app: Optional[Any] = None
         self._handler: Optional[Any] = None
         self._socket_mode_task: Optional[asyncio.Task] = None
@@ -4706,7 +4713,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         command_text = (
             mention_stripped
             if mention_stripped.startswith("/")
-            else _rewrite_known_bang_command(mention_stripped))
+            else _rewrite_known_bang_command(mention_stripped, self.typed_command_prefix))
         if command_text.startswith("/"):
             original_text = text = command_probe_text = command_text
             is_command_text = True
@@ -4799,9 +4806,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             return
         event, dedup_team_id, channel_id = accepted
         original_text = event.get("text", "")
-        # Slack rejects slash commands inside threads, so a leading ``!`` is rewritten to ``/``
-        # — only for known gateway commands, so "!nice work" passes through.
-        command_probe_text = _rewrite_known_bang_command(original_text.lstrip())
+        # Slack rejects slash commands inside threads, so a leading typed prefix (default ``!``) is
+        # rewritten to ``/`` — only for known gateway commands, so "!nice work" passes through.
+        command_probe_text = _rewrite_known_bang_command(original_text.lstrip(), self.typed_command_prefix)
         if command_probe_text != original_text.lstrip():
             original_text = command_probe_text
         is_command_text = command_probe_text.startswith("/")
@@ -7201,6 +7208,7 @@ _YAML_BRIDGE = (  # (yaml key, env var, kind) for apply_yaml_bridge
     ("ignore_other_user_mentions", "SLACK_IGNORE_OTHER_USER_MENTIONS", "lower"),
     ("thread_require_mention", "SLACK_THREAD_REQUIRE_MENTION", "lower"), ("allow_bots", "SLACK_ALLOW_BOTS", "lower"),
     ("thread_followup_silence", "SLACK_THREAD_FOLLOWUP_SILENCE", "lower"),
+    ("typed_command_prefix", "SLACK_TYPED_COMMAND_PREFIX", "str"),
     ("reactions", "SLACK_REACTIONS", "lower"), ("disable_dms", "SLACK_DISABLE_DMS", "lower"),
     ("free_response_channels", "SLACK_FREE_RESPONSE_CHANNELS", "csv"),
     ("require_mention_channels", "SLACK_REQUIRE_MENTION_CHANNELS", "csv"),
