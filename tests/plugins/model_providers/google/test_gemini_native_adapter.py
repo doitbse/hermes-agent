@@ -1170,8 +1170,10 @@ def test_agent_builds_native_vertex_client_from_deferred_callable_key(monkeypatc
         # Gemini 3+ always thinks: no thinking_config must not leave a small cap for thoughts to eat.
         ("google/gemini-4-argon", None, "ceiling"),
         ("gemini-3.8-flash", None, "ceiling"),
-        # Explicitly hidden thoughts keep the caller's small cap (title generation's budget).
-        ("gemini-4-argon", {"includeThoughts": False, "thinkingLevel": "low"}, 100),
+        # Hidden thoughts on Gemini 3+ still think at "low" (no off-switch), so the cap is raised.
+        ("gemini-4-argon", {"includeThoughts": False, "thinkingLevel": "low"}, "ceiling"),
+        # Gemini 2.5's thinkingBudget=0 really disables thinking: the caller's cap stands.
+        ("gemini-2.5-flash", {"includeThoughts": False, "thinkingBudget": 0}, 100),
         # Pre-3 models without thinking_config keep the cap.
         ("gemini-2.0-flash", None, 100),
     ],

@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from agent.reasoning_effort import (
-    KIMI_K3_EFFORTS, KIMI_K3_OVERRIDES, chat_endpoint_efforts, clamp_effort,
+    KIMI_K3_EFFORTS, KIMI_K3_OVERRIDES, bare_gemini_model_id, chat_endpoint_efforts, clamp_effort,
     clamp_reasoning_config, kimi_supported_efforts, requested_effort, tokenhub_effort,
 )
 from agent.message_metadata import DATA_USE, MESSAGE_UID, data_use_requirement
@@ -182,9 +182,10 @@ from agent.gemini_urls import (
 def _raise_gemini_thinking_max_tokens(model: str, reasoning_config: dict | None, requested: Any) -> Any:
     """Raise Gemini output caps that thinking tokens (billed against max_tokens) would otherwise exhaust."""
     thinking_config = _build_gemini_thinking_config(model, reasoning_config)
-    if not thinking_config:
+    # No reasoning_config (aux callers) still needs the model: Gemini 3+ thinks regardless.
+    if not thinking_config and not bare_gemini_model_id(model).lower().startswith("gemini"):
         return requested
-    return effective_gemini_max_output_tokens(requested, thinking_config)
+    return effective_gemini_max_output_tokens(requested, thinking_config, model=model)
 
 
 def _is_openai_api_base_url(base_url: Any) -> bool:

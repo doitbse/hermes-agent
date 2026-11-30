@@ -207,6 +207,11 @@ _SNAPSHOTS: tuple[tuple[str, Optional[str], str, dict], ...] = (
         "claude-opus-5": _OPUS,
         "claude-opus-5-5": _OPUS_5_5,
     }),
+    # Sonnet 5.5 keeps the Sonnet 5 intro rates; Haiku 5.5 matches Haiku 4.5.
+    ("anthropic", _ANTHROPIC_URL, "anthropic-pricing-2026-11", {
+        "claude-sonnet-5-5": ("2.00", "10.00", "0.20", "2.50"),
+        "claude-haiku-5-5": ("1.00", "5.00", "0.10", "1.25"),
+    }),
     # Fable 5.2 and Mythos 5.2 share rates; cache hits are 0.025x input.
     ("anthropic", _ANTHROPIC_URL, "anthropic-pricing-2026-11", {
         ("claude-fable-5-2", "claude-mythos-5-2"): _FABLE_5_2,
@@ -260,6 +265,10 @@ _SNAPSHOTS: tuple[tuple[str, Optional[str], str, dict], ...] = (
         "anthropic.claude-fable-5-2": _FABLE_5_2,
     }),
     ("bedrock", _BEDROCK_URL, "bedrock-pricing-2026-06", {"anthropic.claude-sonnet-5": _SONNET}),
+    ("bedrock", _BEDROCK_URL, "anthropic-list-2026-11", {
+        "anthropic.claude-sonnet-5-5": ("2.00", "10.00", "0.20", "2.50"),
+        "anthropic.claude-haiku-5-5": ("1.00", "5.00", "0.10", "1.25"),
+    }),
     ("bedrock", _BEDROCK_URL, "bedrock-pricing-2026-04", {
         ("anthropic.claude-sonnet-4-6", "anthropic.claude-sonnet-4-5"): _SONNET,
         "anthropic.claude-haiku-4-5": ("0.80", "4.00", "0.08", "1.00"),

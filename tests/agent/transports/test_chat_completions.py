@@ -401,12 +401,14 @@ class TestChatCompletionsBuildKwargs:
         assert kw38["max_tokens"] == GEMINI_DEFAULT_MAX_OUTPUT_TOKENS
         assert kw38["extra_body"]["thinking_config"]["thinkingLevel"] == "medium"
 
-    def test_gemini_without_thinking_keeps_explicit_max_tokens(self, transport):
+    @pytest.mark.parametrize(("model", "expected"), [("gemini-3.7-flash", "ceiling"), ("gemini-2.0-flash", 4096)])
+    def test_gemini_without_reasoning_config_raises_cap_only_on_always_thinking_models(self, transport, model, expected):
+        from agent.gemini_model_family import GEMINI_DEFAULT_MAX_OUTPUT_TOKENS
         from providers import get_provider_profile
 
         profile = get_provider_profile("gemini")
         kw = transport.build_kwargs(
-            model="gemini-3.7-flash",
+            model=model,
             messages=[{"role": "user", "content": "Hi"}],
             provider_profile=profile,
             provider_name="gemini",
@@ -414,7 +416,7 @@ class TestChatCompletionsBuildKwargs:
             max_tokens=4096,
             max_tokens_param_fn=lambda n: {"max_tokens": n},
         )
-        assert kw["max_tokens"] == 4096
+        assert kw["max_tokens"] == (GEMINI_DEFAULT_MAX_OUTPUT_TOKENS if expected == "ceiling" else expected)
 
 
 
