@@ -1099,3 +1099,131 @@ class TestHtmlLineBreaks:
             "x / y | `<br>`\n"
             "p / q | r"
         )
+
+
+class TestMultiBacktickCodeSpans:
+    """CommonMark variable-length backtick code spans (issue #344)."""
+
+    REGRESSION = (
+        "On `C1` (`33/40` on Opus vs `40/40` on Sonnet), all 7 Opus misses were `D7` Slack "
+        "formatting checks where Opus wrapped the branch/issue identifier in markdown backticks "
+        "(e.g. `` `fix/nix_1094` ``), which tripped `D7`'s repo-link/identifier formatting check."
+    )
+    EXPECTED_MRKDWN = (
+        "On `C1` (`33/40` on Opus vs `40/40` on Sonnet), all 7 Opus misses were `D7` Slack "
+        "formatting checks where Opus wrapped the branch/issue identifier in markdown backticks "
+        "(e.g. `fix/nix_1094`), which tripped `D7`'s repo-link/identifier formatting check."
+    )
+    EXPECTED_ELEMENTS = [
+        {"type": "text", "text": "On "},
+        {"type": "text", "text": "C1", "style": {"code": True}},
+        {"type": "text", "text": " ("},
+        {"type": "text", "text": "33/40", "style": {"code": True}},
+        {"type": "text", "text": " on Opus vs "},
+        {"type": "text", "text": "40/40", "style": {"code": True}},
+        {"type": "text", "text": " on Sonnet), all 7 Opus misses were "},
+        {"type": "text", "text": "D7", "style": {"code": True}},
+        {"type": "text", "text": " Slack formatting checks where Opus wrapped the branch/issue "
+                                 "identifier in markdown backticks (e.g. "},
+        {"type": "text", "text": "`fix/nix_1094`", "style": {"code": True}},
+        {"type": "text", "text": "), which tripped "},
+        {"type": "text", "text": "D7", "style": {"code": True}},
+        {"type": "text", "text": "'s repo-link/identifier formatting check."},
+    ]
+
+    @staticmethod
+    def _section_elements(blocks):
+        assert len(blocks) == 1 and blocks[0]["type"] == "rich_text"
+        el = blocks[0]["elements"][0]
+        if el["type"] == "rich_text_list":
+            el = el["elements"][0]
+        assert el["type"] == "rich_text_section"
+        return el["elements"]
+
+    def test_regression_in_bullet_item(self):
+        blocks = render_blocks(f"- {self.REGRESSION}", mrkdwn_fn=_fmt())
+        assert blocks[0]["elements"][0]["type"] == "rich_text_list"
+        assert self._section_elements(blocks) == self.EXPECTED_ELEMENTS
+        assert blocks_fallback_text(blocks) == f"• {self.EXPECTED_MRKDWN}"
+
+    def test_regression_in_plain_paragraph_routes_to_rich_text(self):
+        blocks = render_blocks(self.REGRESSION, mrkdwn_fn=_fmt())
+        assert _types(blocks) == ["rich_text"]
+        assert self._section_elements(blocks) == self.EXPECTED_ELEMENTS
+        assert blocks_fallback_text(blocks) == self.EXPECTED_MRKDWN
+
+    def test_regression_through_format_message(self):
+        assert _fmt()(self.REGRESSION) == self.EXPECTED_MRKDWN
+
+    def test_single_backtick_paragraph_stays_section(self):
+        blocks = render_blocks("plain `code` here", mrkdwn_fn=_fmt())
+        assert _types(blocks) == ["section"]
+        assert blocks[0]["text"]["text"] == "plain `code` here"
+
+    def test_double_backtick_lone_backtick(self):
+        md = "a `` ` `` b *x*"
+        blocks = render_blocks(md, mrkdwn_fn=_fmt())
+        assert self._section_elements(blocks) == [
+            {"type": "text", "text": "a "},
+            {"type": "text", "text": "`", "style": {"code": True}},
+            {"type": "text", "text": " b "},
+            {"type": "text", "text": "x", "style": {"italic": True}},
+        ]
+        assert _fmt()(md) == "a `'` b _x_"
+        assert blocks_fallback_text(blocks) == _fmt()(md)
+
+    def test_double_backtick_without_padding_keeps_inner_backtick(self):
+        md = "``a`b`` and `c`"
+        elements = self._section_elements(render_blocks(md, mrkdwn_fn=_fmt()))
+        assert elements[0] == {"type": "text", "text": "a`b", "style": {"code": True}}
+        assert elements[-1] == {"type": "text", "text": "c", "style": {"code": True}}
+        assert _fmt()(md) == "`a'b` and `c`"
+
+    def test_all_space_content_is_not_stripped(self):
+        elements = self._section_elements(render_blocks("x ``  `` y"))
+        assert {"type": "text", "text": "  ", "style": {"code": True}} in elements
+
+    def test_triple_backtick_inline_span(self):
+        md = "x ``` ``foo`` ``` y **bold**"
+        blocks = render_blocks(md, mrkdwn_fn=_fmt())
+        assert self._section_elements(blocks) == [
+            {"type": "text", "text": "x "},
+            {"type": "text", "text": "``foo``", "style": {"code": True}},
+            {"type": "text", "text": " y "},
+            {"type": "text", "text": "bold", "style": {"bold": True}},
+        ]
+        assert _fmt()(md) == "x `''foo''` y *bold*"
+        assert blocks_fallback_text(blocks) == _fmt()(md)
+
+    def test_single_line_triple_fence_without_padding_unchanged(self):
+        assert _fmt()("run ```echo ok```") == "run ```echo ok```"
+
+    def test_emphasis_wrapping_multi_backtick_code(self):
+        md = "**`` `bold_code` ``** after *it*"
+        blocks = render_blocks(md, mrkdwn_fn=_fmt())
+        assert self._section_elements(blocks) == [
+            {"type": "text", "text": "`bold_code`", "style": {"bold": True, "code": True}},
+            {"type": "text", "text": " after "},
+            {"type": "text", "text": "it", "style": {"italic": True}},
+        ]
+        assert _fmt()(md) == "*`bold_code`​* after _it_"
+        assert blocks_fallback_text(blocks) == "*`bold_code`* after _it_"
+
+    def test_emphasis_after_multi_backtick_span_keeps_parity(self):
+        # Splitting ``` `` `x` `` ``` on inner backticks used to leave **y** inside "code".
+        out = _fmt()("see `` `x` `` then **y** and `z`")
+        assert out == "see `x` then *y* and `z`"
+
+    def test_multi_backtick_code_in_link_label(self):
+        out = _fmt()("[`` `a` ``](https://example.com)")
+        assert out == "<https://example.com|`a`>"
+
+    def test_multi_backtick_code_in_table_cell(self):
+        md = "| a | b |\n|---|---|\n| `` `x` `` | y |"
+        blocks = render_blocks(md)
+        cell = blocks[0]["rows"][1][0]["elements"][0]["elements"]
+        assert cell == [{"type": "text", "text": "`x`", "style": {"code": True}}]
+
+    def test_br_inside_multi_backtick_code_stays_literal(self):
+        out = _fmt()("a<br>b `` x<br>`y` ``")
+        assert out == "a\nb `x<br>'y'`"
