@@ -89,7 +89,8 @@ MODEL_VARIANTS: list[tuple[str, str, str, str, dict[str, Any]]] = [
      {"max_tokens": 4096}),
     # Explicit max_tokens on a generic endpoint -> plain max_tokens.
     ("variant:custom-max-tokens", "custom", "my-local-model", "http://127.0.0.1:8080/v1", {"max_tokens": 4096}),
-    # Explicit small max_tokens on Gemini thinking: raised for the thinking budget when enabled.
+    # Explicit small max_tokens on Gemini 3+: raised to the model ceiling even with reasoning unset or
+    # off, since hidden thinking still bills against maxOutputTokens (khala#336).
     ("variant:gemini-max-tokens", "gemini", "gemini-3-pro", "https://generativelanguage.googleapis.com/v1beta",
      {"max_tokens": 1024}),
 ]
