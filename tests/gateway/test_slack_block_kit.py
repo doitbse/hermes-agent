@@ -9,6 +9,7 @@ from plugins.platforms.slack.block_kit import (
     _header_block,
     _render_markdown,
     _render_table,
+    _section_block,
     blocks_fallback_text,
     estimate_text_chars,
     plan_messages,
@@ -34,6 +35,24 @@ class TestRenderBlocksBasics:
         assert blocks[0]["type"] == "header"
         assert blocks[0]["text"]["type"] == "plain_text"
         assert blocks[0]["text"]["text"] == "Title"
+
+
+class TestParagraphsAvoidSectionFold:
+    """Slack folds a long mrkdwn ``section`` behind a 3-line "Show more" toggle; paragraphs render
+    as ``rich_text_section`` and any remaining section is built with ``expand``."""
+
+    def test_paragraph_renders_as_rich_text_section(self):
+        md = "line one with **bold**\nline two\nline three\nline four"
+        blocks = render_blocks(md)
+        assert _types(blocks) == ["rich_text"]
+        (el,) = blocks[0]["elements"]
+        assert el["type"] == "rich_text_section"
+        assert {"type": "text", "text": "bold", "style": {"bold": True}} in el["elements"]
+        assert "".join(c["text"] for c in el["elements"]) == md.replace("**", "")
+
+    def test_section_block_sets_expand(self):
+        assert _section_block("hi") == {
+            "type": "section", "expand": True, "text": {"type": "mrkdwn", "text": "hi"}}
 
 
 class TestNestedLists:
@@ -688,8 +707,25 @@ class TestRichTextMessageBudget:
 
     def test_sections_only_message_is_not_char_capped(self):
         # Slack caps aggregate text only once rich_text is present.
+        blocks = [_section_block("w" * 2000) for _ in range(10)]
+        assert len(split_block_batches(blocks)) == 1
+
+    def test_long_paragraph_splits_across_messages(self):
         md = "\n\n".join("w" * 2000 for _ in range(10))
-        assert len(render_block_batches(md)) == 1
+        batches = render_block_batches(md)
+        assert len(batches) == 2
+        _assert_batches_fit(batches)
+
+    def test_single_line_paragraph_over_budget_cuts_between_words(self):
+        words = [f"word{i:05d}" for i in range(MAX_RICH_TEXT_MESSAGE_CHARS // 5)]
+        line = " ".join(words)
+        batches = render_block_batches(line)
+        assert len(batches) > 1
+        _assert_batches_fit(batches)
+        texts = ["".join(c["text"] for c in b["elements"][0]["elements"])
+                 for batch in batches for b in batch]
+        assert "".join(texts) == line
+        assert all(t.endswith(" ") for t in texts[:-1])
 
     def test_divider_only_content_declines(self):
         assert render_block_batches("\n\n".join(["---"] * (MAX_BLOCKS + 10))) is None
@@ -1155,10 +1191,13 @@ class TestMultiBacktickCodeSpans:
     def test_regression_through_format_message(self):
         assert _fmt()(self.REGRESSION) == self.EXPECTED_MRKDWN
 
-    def test_single_backtick_paragraph_stays_section(self):
+    def test_single_backtick_paragraph_is_rich_text(self):
         blocks = render_blocks("plain `code` here", mrkdwn_fn=_fmt())
-        assert _types(blocks) == ["section"]
-        assert blocks[0]["text"]["text"] == "plain `code` here"
+        assert self._section_elements(blocks) == [
+            {"type": "text", "text": "plain "},
+            {"type": "text", "text": "code", "style": {"code": True}},
+            {"type": "text", "text": " here"},
+        ]
 
     def test_double_backtick_lone_backtick(self):
         md = "a `` ` `` b *x*"

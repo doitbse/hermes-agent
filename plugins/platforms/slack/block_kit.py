@@ -440,7 +440,8 @@ def _list_block(
 
 
 def _section_block(text: str) -> Block:
-    return {"type": "section", "text": {"type": "mrkdwn", "text": text}}
+    # Without ``expand`` Slack may collapse a long section behind a "Show more" toggle.
+    return {"type": "section", "expand": True, "text": {"type": "mrkdwn", "text": text}}
 
 
 # Slack measures the budget on its mrkdwn rendering: a unicode emoji counts as its ``:shortcode:``
@@ -589,9 +590,8 @@ def render_block_batches(
     """Convert agent markdown to Block Kit ``blocks``, one list per Slack message.
     Args:
         markdown: The agent's response text (standard markdown).
-        mrkdwn_fn: Optional callable converting a markdown paragraph to Slack
-            mrkdwn for ``section`` blocks (the adapter passes
-            ``format_message``).  When ``None``, the raw paragraph text is used.
+        mrkdwn_fn: Accepted for signature compatibility and ignored: paragraphs render as
+            ``rich_text_section`` from the markdown itself, not as mrkdwn ``section`` text.
 
     Returns:
         Batches that each fit one message (see :func:`split_block_batches`), or ``None`` when the
@@ -749,8 +749,11 @@ def _split_long_line(line: list[dict[str, Any]], limit: int) -> list[list[dict[s
         for i, ch in enumerate(text):
             c = _text_cost(ch)
             if cost + c > limit and i > start:
-                atoms.append({**child, "text": text[start:i]})
-                start, cost = i, 0
+                # Prefer cutting after a space in the back half of the window over mid-word.
+                space = text.rfind(" ", start + (i - start) // 2, i)
+                cut = space + 1 if space > start else i
+                atoms.append({**child, "text": text[start:cut]})
+                start, cost = cut, sum(_text_cost(x) for x in text[cut:i])
             cost += c
         atoms.append({**child, "text": text[start:]} if text else child)
     return _pack(atoms, limit)
@@ -862,14 +865,9 @@ def _render_markdown(markdown: str, fmt) -> Optional[list[Block]]:
             para.clear()
             if not text:
                 return
-            # section mrkdwn only knows single-backtick code; rich_text styles the span itself.
-            if has_multi_backtick_code(text):
-                blocks.append(_rich_text_block("rich_text_section", _inline_elements(text)))
-                return
-            rendered = fmt(text)
-            # Split oversized sections on the 3000-char limit.
-            for chunk in _split_text(rendered, MAX_SECTION_TEXT):
-                blocks.append(_section_block(chunk))
+            # rich_text, not a mrkdwn section: Slack folds long sections behind "Show more", and
+            # section mrkdwn misses multi-backtick code. Oversized paragraphs are split at batching.
+            blocks.append(_rich_text_block("rich_text_section", _inline_elements(text)))
         while i < n:
             line = lines[i]
 
