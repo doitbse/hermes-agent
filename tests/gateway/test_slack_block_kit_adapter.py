@@ -318,8 +318,8 @@ class TestFormatMessageBacktickLinks:
 
     def test_backtick_markdown_link(self):
         adapter, _ = _make_adapter()
-        assert adapter.format_message("`[doitbse/resolve](https://github.com/doitbse/resolve)`") == (
-            "<https://github.com/doitbse/resolve|doitbse/resolve>")
+        assert adapter.format_message("`[acme/resolve](https://github.com/acme/resolve)`") == (
+            "<https://github.com/acme/resolve|acme/resolve>")
 
     def test_plain_inline_code_untouched(self):
         adapter, _ = _make_adapter()
