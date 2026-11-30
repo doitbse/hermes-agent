@@ -165,6 +165,14 @@ _BARE_URL_RE = re.compile(r"https?://[^\s<>]+")
 _URL_TRAILING_PUNCT = ".,;:!?*~"
 # HTML line breaks the agent puts in table cells; rich_text needs a real "\n".
 _BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+# Slack emoji shortcode (``:+1:``, ``:wave::skin-tone-2:``). rich_text does not parse them, so they
+# become ``emoji`` elements. The guards keep ``12:30:00``, ``std::vector`` and ``urn:a:b`` literal;
+# a lone ``_`` (italic delimiter, not part of a word) is allowed so ``_:thread:_`` still matches.
+_EMOJI_SHORTCODE_RE = re.compile(
+    r"(?:(?<![\w:/])|(?<=(?<!\w)_))"
+    r":((?:[a-z0-9][a-z0-9_+-]*|[+-][a-z0-9_+-]+)(?:::skin-tone-[2-6])?):"
+    r"(?:(?![\w:/])|(?=_(?!\w)))"
+)
 
 
 def _mention_element(body: str) -> Optional[dict[str, Any]]:
@@ -184,7 +192,7 @@ def _mention_element(body: str) -> Optional[dict[str, Any]]:
     return None
 
 
-# Shielded token: (kind, raw source, *payload). kind is code/text/link/mention.
+# Shielded token: (kind, raw source, *payload). kind is code/text/link/mention/emoji.
 _Token = Tuple[str, ...]
 
 
@@ -226,6 +234,8 @@ def _shield_tokens(text: str) -> Tuple[str, list[_Token]]:
     s = _SLACK_LINK_RE.sub(lambda m: link(m.group(1), m.group(2) or m.group(1), m.group(0)), s)
     s = _BARE_URL_RE.sub(bare_url, s)
     s = _SLACK_MENTION_RE.sub(lambda m: put(("mention", m.group(0), m.group(1))), s)
+    # Last of the opaque tokens: shortcodes inside code, URLs and link labels stay literal.
+    s = _EMOJI_SHORTCODE_RE.sub(lambda m: put(("emoji", m.group(0), m.group(1))), s)
     # After code (`<br>` stays literal) and bare URLs (which stop at `<`). A placeholder,
     # not a raw "\n", so emphasis can still span the break.
     s = _BR_RE.sub(lambda m: put(("text", "\n")), s)
@@ -295,6 +305,9 @@ def _emit_token(elements: list[dict[str, Any]], tokens: list[_Token], tok: _Toke
     elif kind == "mention" and (mention := _mention_element(tok[2])) is not None:
         # Slack rejects ``style`` on user/channel/usergroup/broadcast elements.
         elements.append(mention)
+    elif kind == "emoji":
+        # ``emoji`` takes no ``style`` either (invalid_blocks).
+        elements.append({"type": "emoji", "name": tok[2]})
     else:
         _emit_text(elements, tok[1], style)
 
@@ -322,7 +335,7 @@ def _walk_emphasis(elements: list[dict[str, Any]], tokens: list[_Token], s: str,
 def _inline_elements(text: str) -> list[dict[str, Any]]:
     """Parse a run of inline markdown into rich_text section child elements.
     Produces ``text`` elements (optionally styled bold/italic/strike/code), ``link`` elements and
-    unstyled mention elements. Unmatched markup is emitted verbatim as plain text, so this never
+    unstyled mention / emoji elements. Unmatched markup is emitted verbatim as plain text, so this never
     loses characters."""
     elements: list[dict[str, Any]] = []
     shielded, tokens = _shield_tokens(text)
@@ -348,12 +361,27 @@ def _nonempty_elements(elements: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return els or [{"type": "text", "text": " "}]
 
 
+_FLATTEN_INLINE = {
+    "text": lambda e: e.get("text") or "",
+    "emoji": lambda e: f":{e['name']}:",
+    "link": lambda e: e.get("text") or e.get("url", ""),
+    "user": lambda e: f"<@{e['user_id']}>",
+    "channel": lambda e: f"<#{e['channel_id']}>",
+    "usergroup": lambda e: f"<!subteam^{e['usergroup_id']}>",
+    "broadcast": lambda e: f"<!{e['range']}>",
+}
+
+
+def _flatten_inline(elements: list[dict[str, Any]]) -> str:
+    """Plain text of ``_inline_elements`` output: markup gone, shortcodes and labels kept."""
+    return "".join(_FLATTEN_INLINE.get(e.get("type"), lambda _e: "")(e) for e in elements)
+
+
 def _header_block(text: str, level: int = 1) -> Optional[Block]:
-    # header blocks are plain_text only, 150 char cap; links keep their label.
-    clean = _LINK_RE.sub(r"\1", text)
-    clean = _SLACK_LINK_RE.sub(lambda m: m.group(2) or m.group(1), clean)
-    clean = re.sub(r"[*_~`]", "", clean).strip()
-    if not clean:
+    # header blocks are plain_text only, 150 char cap; links keep their label. Flattening parsed
+    # elements (not stripping ``*_~` ``) keeps ``:face_with_monocle:``, snake_case and ``2 * 3``.
+    clean = _flatten_inline(_inline_elements(text)).replace("\n", " ").strip()
+    if not clean or not re.sub(r"[*_~`]", "", clean).strip():
         # Emphasis-/whitespace-only header (e.g. "# ***" or "#   ") reduces to
         # empty; Slack rejects an empty plain_text with invalid_blocks. Skip it
         # (caller drops None) rather than poison the whole payload.
@@ -784,6 +812,8 @@ def _inline_mrkdwn(el: dict[str, Any]) -> str:
         return f"<!subteam^{el.get('usergroup_id', '')}>"
     if etype == "broadcast":
         return f"<!{el.get('range', 'here')}>"
+    if etype == "emoji":
+        return f":{el.get('name', '')}:"
     text = _escape_mrkdwn(el.get("text") or "")
     if etype == "link":
         url = el.get("url") or ""
