@@ -359,17 +359,23 @@ def _quote_block(lines: list[str]) -> Block:
     return _rich_text_block("rich_text_quote", section_children)
 
 
-def _list_block(items: list[tuple[int, bool, str]]) -> Block:
+def _list_block(
+    items: list[tuple[Any, ...]], numbered: Optional[dict[int, int]] = None,
+) -> Block:
     """Build ONE rich_text block from consecutive list items.
-    ``items`` is a list of ``(indent, ordered, text)``. Each contiguous run sharing the same
-    (indent, ordered) becomes a ``rich_text_list`` element; indentation changes start a new element,
-    which is how Slack renders true nesting. Slack numbers each element from 1, so an ordered
-    run resumed after a nested one carries ``offset`` (items already numbered at its indent)."""
+    ``items`` is a list of ``(indent, ordered, text[, start_num])``. Each contiguous run sharing the
+    same (indent, ordered) becomes a ``rich_text_list`` element; indentation changes start a new
+    element, which is how Slack renders true nesting. Slack numbers each element from 1, so an
+    ordered run carries ``offset``: items already numbered at its indent (``numbered``, which the
+    caller may share across blocks so numbering survives an interrupting quote or code block), or
+    the source's explicit start number minus one, whichever is larger."""
     elements: list[dict[str, Any]] = []
     cur: Optional[dict[str, Any]] = None
     cur_key: Optional[tuple[int, bool]] = None
-    numbered: dict[int, int] = {}  # ordered items so far per indent, in the current parent
-    for indent, ordered, text in items:
+    if numbered is None:
+        numbered = {}  # ordered items so far per indent, in the current parent
+    for indent, ordered, text, *rest in items:
+        start_num = rest[0] if rest else None
         key = (indent, ordered)
         if key != cur_key:
             for deeper in [d for d in numbered if d > indent]:
@@ -379,8 +385,11 @@ def _list_block(items: list[tuple[int, bool, str]]) -> Block:
             cur = {
                 "type": "rich_text_list", "style": "ordered" if ordered else "bullet",
                 "indent": indent, "elements": []}
-            if numbered.get(indent):
-                cur["offset"] = numbered[indent]
+            offset = max(
+                numbered.get(indent, 0), start_num - 1 if ordered and start_num else 0)
+            if offset:
+                cur["offset"] = offset
+                numbered[indent] = offset
             elements.append(cur)
             cur_key = key
         if ordered:
@@ -796,10 +805,14 @@ def _render_markdown(markdown: str, fmt) -> Optional[list[Block]]:
         i = 0
         n = len(lines)
         para: list[str] = []
+        # Ordered numbering per indent; quotes, code and tables between items continue it,
+        # while paragraphs, headings and rules start the next list from 1.
+        numbered: dict[int, int] = {}
 
         def flush_para() -> None:
             if not para:
                 return
+            numbered.clear()
             text = "\n".join(para).strip()
             para.clear()
             if not text:
@@ -836,6 +849,7 @@ def _render_markdown(markdown: str, fmt) -> Optional[list[Block]]:
             # Horizontal rule → divider
             if _HR_RE.match(line):
                 flush_para()
+                numbered.clear()
                 blocks.append(_divider_block())
                 i += 1
                 continue
@@ -844,6 +858,7 @@ def _render_markdown(markdown: str, fmt) -> Optional[list[Block]]:
             hm = _HEADER_RE.match(line)
             if hm:
                 flush_para()
+                numbered.clear()
                 header = _heading_block(hm.group(2), len(hm.group(1)))
                 if header is not None:
                     blocks.append(header)
@@ -885,23 +900,24 @@ def _render_markdown(markdown: str, fmt) -> Optional[list[Block]]:
             # List group (bullets + ordered, with nesting)
             if _is_list_line(line):
                 flush_para()
-                items: list[tuple[int, bool, str]] = []
+                items: list[tuple[int, bool, str, Optional[int]]] = []
                 while i < n:
                     bm = _BULLET_RE.match(lines[i])
                     om = _ORDERED_RE.match(lines[i])
                     if bm:
-                        items.append((_indent_level(bm.group(1)), False, bm.group(2)))
+                        items.append((_indent_level(bm.group(1)), False, bm.group(2), None))
                         i += 1
                     elif om:
-                        items.append((_indent_level(om.group(1)), True, om.group(3)))
+                        items.append(
+                            (_indent_level(om.group(1)), True, om.group(3), int(om.group(2))))
                         i += 1
                     elif _is_block_start(lines, i):
                         # Indented table/fence/quote/header/rule: let the outer loop handle it.
                         break
                     elif lines[i].strip() and lines[i].startswith((" ", "\t")) and items:
                         # continuation line of the previous item
-                        indent, ordered, txt = items[-1]
-                        items[-1] = (indent, ordered, txt + " " + lines[i].strip())
+                        indent, ordered, txt, num = items[-1]
+                        items[-1] = (indent, ordered, txt + " " + lines[i].strip(), num)
                         i += 1
                     elif not lines[i].strip() and items:
                         # Blank line inside a list run. LLM-authored ordered
@@ -921,7 +937,7 @@ def _render_markdown(markdown: str, fmt) -> Optional[list[Block]]:
                             break
                     else:
                         break
-                blocks.append(_list_block(items))
+                blocks.append(_list_block(items, numbered))
                 continue
 
             # Default: accumulate into a paragraph
