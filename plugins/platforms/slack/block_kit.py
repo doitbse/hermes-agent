@@ -92,8 +92,18 @@ def _indent_level(spaces: str) -> int:
 # ----------------------------------------------------------------------------
 
 # Order matters: code first (opaque), then links, then emphasis.
+<<<<<<< HEAD
 _INLINE_CODE_RE = re.compile(r"`([^`]+)`")
 _LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\(([^()\s]+(?:\([^()]*\)[^()\s]*)*)\)")
+=======
+# CommonMark code span: group 1 is the backtick run, closed by a run of the same length;
+# group 2 is the raw inner text (read it via ``_inline_code_text``).
+_INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)([^\n]+?)(?<!`)\1(?!`)")
+# A label may hold one level of balanced brackets: ``[posts/[postId]/route.ts](url)``
+# (Next.js / SvelteKit dynamic-route paths) is a link, not literal text.
+_LINK_LABEL = r"\[((?:[^\[\]\n]|\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*\])+)\]"
+_LINK_RE = re.compile(r"(?<!!)" + _LINK_LABEL + r"\(([^()\s]+(?:\([^()]*\)[^()\s]*)*)\)")
+>>>>>>> d73db52504 (fix(slack): support CommonMark multi-backtick inline code spans (khala#344))
 # Slack mrkdwn autolink: <scheme:target> or <scheme:target|label>.
 _SLACK_LINK_RE = re.compile(
     r"<([a-zA-Z][a-zA-Z0-9+.\-]*:[^>|]+)(?:\|([^>]+))?>"
@@ -120,6 +130,36 @@ _EMPHASIS = ((_BOLD_RE, "bold"), (_STRIKE_RE, "strike"), (_ITALIC_RE, "italic"))
 # NUL in the input is shielded too so it can never forge a placeholder.
 _CODE_OR_NUL_RE = re.compile(_INLINE_CODE_RE.pattern + r"|\x00")
 _PLACEHOLDER_RE = re.compile(r"\x00(\d+)\x00")
+_SINGLE_TICK_SPAN_RE = re.compile(r"`[^`]+`")
+
+
+def _inline_code_text(m: re.Match) -> str:
+    """Code text of an ``_INLINE_CODE_RE`` match: a multi-backtick span drops one padding
+    space per side (CommonMark 6.1), so ```` `x` ```` is ```x```."""
+    fence, inner = m.group(1), m.group(2)
+    if len(fence) > 1 and len(inner) >= 2 and inner[0] == inner[-1] == " " and inner.strip(" "):
+        return inner[1:-1]
+    return inner
+
+
+def mrkdwn_code(code: str) -> str:
+    """Single-backtick mrkdwn span for ``code``. mrkdwn has no multi-backtick spans, so an
+    inner backtick would close the span early and flip code/prose parity for the rest of the
+    line: ```x``` passes through as-is, any other backtick becomes ``'``."""
+    if _SINGLE_TICK_SPAN_RE.fullmatch(code):
+        return code
+    return "`" + code.replace("`", "'") + "`"
+
+
+def mrkdwn_code_span(m: re.Match) -> str:
+    """mrkdwn for an ``_INLINE_CODE_RE`` match; single-backtick spans are left verbatim."""
+    return m.group(0) if len(m.group(1)) == 1 else mrkdwn_code(_inline_code_text(m))
+
+
+def has_multi_backtick_code(text: str) -> bool:
+    return any(len(m.group(1)) > 1 for m in _INLINE_CODE_RE.finditer(text))
+
+
 # rich_text does not autolink, so a bare URL would render as dead text.
 _BARE_URL_RE = re.compile(r"https?://[^\s<>]+")
 # Sentence punctuation (and a closing emphasis delimiter) after a URL is not part of it.
@@ -170,10 +210,11 @@ def _shield_tokens(text: str) -> Tuple[str, list[_Token]]:
     def code_or_nul(m: re.Match) -> str:
         if not m.group(1):
             return put(("text", m.group(0)))
-        code = put(("code", m.group(0), m.group(1)))
+        inner = _inline_code_text(m)
+        code = put(("code", m.group(0), inner))
         # `<url|label>` / `[label](url)`: a clickable, code-styled link.
         for rx, url_i, label_i in ((_LINK_RE, 2, 1), (_SLACK_LINK_RE, 1, 2)):
-            lm = rx.fullmatch(m.group(1))
+            lm = rx.fullmatch(inner)
             # A bare `<url>` stays literal code; only a labeled link is unwrapped.
             if lm and lm.group(label_i):
                 label = lm.group(label_i)
@@ -747,7 +788,7 @@ def _inline_mrkdwn(el: dict[str, Any]) -> str:
     style = el.get("style") or {}
     for key, mark in _MRKDWN_MARKS:
         if style.get(key):
-            core = f"{mark}{core}{mark}"
+            core = mrkdwn_code(core) if key == "code" else f"{mark}{core}{mark}"
     lead = text[: len(text) - len(text.lstrip())]
     return lead + core + text[len(text.rstrip()):]
 
@@ -816,6 +857,10 @@ def _render_markdown(markdown: str, fmt) -> Optional[list[Block]]:
             text = "\n".join(para).strip()
             para.clear()
             if not text:
+                return
+            # section mrkdwn only knows single-backtick code; rich_text styles the span itself.
+            if has_multi_backtick_code(text):
+                blocks.append(_rich_text_block("rich_text_section", _inline_elements(text)))
                 return
             rendered = fmt(text)
             # Split oversized sections on the 3000-char limit.
@@ -1103,9 +1148,25 @@ def heading_marks(node: dict) -> str:
 def link_mrkdwn(url: str, label: str) -> str:
     """mrkdwn link; it has no emphasis inside a label, so bold the whole link instead
     (U+200B before the closing ``*`` as in ``_convert_bold``, since it follows ``>``)."""
+<<<<<<< HEAD
     clean = re.sub(r"\*\*(.+?)\*\*|__(.+?)__", lambda b: b.group(1) or b.group(2), label)
     link = f"<{url}|{clean}>"
     return f"*{link}\u200b*" if clean != label else link
+=======
+    code_spans: list[str] = []
+    shielded = _INLINE_CODE_RE.sub(
+        lambda m: (code_spans.append(mrkdwn_code_span(m)), f"\x00LC{len(code_spans) - 1}\x00")[1],
+        label,
+    )
+    clean_shielded = _LABEL_BOLD_RE.sub(lambda b: b.group(1) or b.group(2), shielded)
+    clean = re.sub(r"\x00LC(\d+)\x00", lambda m: code_spans[int(m.group(1))], clean_shielded)
+    # The label may already be mrkdwn-escaped (``format_message`` output): unescape first so
+    # ``&lt;!here>`` is not double-escaped to ``&amp;lt;``.
+    unescaped = clean.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    escaped_label = _escape_mrkdwn(unescaped)
+    link = f"<{_escape_link_url(url)}|{escaped_label}>"
+    return f"*{link}\u200b*" if clean_shielded != shielded else link
+>>>>>>> d73db52504 (fix(slack): support CommonMark multi-backtick inline code spans (khala#344))
 
 
 def plan_messages(chunks: list[str], batches: Optional[list[list[Block]]]) -> list[tuple[str, Optional[list[Block]]]]:
