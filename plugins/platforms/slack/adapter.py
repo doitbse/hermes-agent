@@ -68,14 +68,7 @@ try:  # sibling modules; support both package and flat plugin-dir import
     from .adapter_socket_lifecycle import SlackSocketLifecycleMixin
     from .adapter_image_batch import collect_image_uploads
 except ImportError:  # pragma: no cover - plugin loaded outside package context
-<<<<<<< HEAD
-    from block_kit import heading_marks, link_mrkdwn, plan_messages, render_block_batches, sanitize_blocks  # type: ignore
-=======
-    from adapter_forwarded import (  # type: ignore
-        append_forwards, files_with_forwarded, is_forward, own_bot_ids, shared_message_sections,
-        slack_file_marker as _slack_file_marker)
     from block_kit import _INLINE_CODE_RE, heading_marks, link_mrkdwn, mrkdwn_code_span, plan_messages, render_block_batches, sanitize_blocks  # type: ignore
->>>>>>> d73db52504 (fix(slack): support CommonMark multi-backtick inline code spans (khala#344))
     from adapter_slash_lane import SlashHandoffLanes  # type: ignore
     from adapter_slash_payload import slash_command_text, slash_thread_id  # type: ignore
     from adapter_reactions_context import slack_reactions_marker  # type: ignore
@@ -3156,7 +3149,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, BasePlatformAdapter):
 
         def _protect_code(m):
             # A single-backtick code-wrapped link/autolink is unwrapped so it stays clickable.
-            if len(m.group(1)) == 1 and re.fullmatch(r"<https?://[^>\n]+>|" + _LINK_LABEL + r"\([^()\s]+(?:\([^()]*\)[^()\s]*)*\)", m.group(2)):
+            if len(m.group(1)) == 1 and re.fullmatch(r"<https?://[^>\n]+>|\[[^\]]+\]\([^()\s]+\)", m.group(2)):
                 return m.group(2)
             return _ph(mrkdwn_code_span(m))
 
@@ -3189,15 +3182,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, BasePlatformAdapter):
         # "&amp;lt;" twice). ``None`` marks the escape step.
         passes = (
             (r"(```(?:[^\n]*\n)?[\s\S]*?```)", _protect_fence, 0),
-<<<<<<< HEAD
-            (r"(`[^`]+`)", lambda m: m.group(1)[1:-1] if re.fullmatch(r"<https?://[^>\n]+>|\[[^\]]+\]\([^()\s]+\)", m.group(1)[1:-1]) else _ph(m.group(0)), 0),
-            (r"(?<!!)\[([^\]]+)\]\(([^()]*(?:\([^()]*\)[^()]*)*)\)", _convert_markdown_link, 0),
-=======
-            # Link labels allow two levels of balanced brackets (``[posts/[postId]/route.ts](url)``).
             # Multi-backtick spans are one unit; splitting on inner backticks flips code parity.
             (_INLINE_CODE_RE.pattern, _protect_code, 0),
-            (r"(?<!!)" + _LINK_LABEL + r"\(([^()]*(?:\([^()]*\)[^()]*)*)\)", _convert_markdown_link, 0),
->>>>>>> d73db52504 (fix(slack): support CommonMark multi-backtick inline code spans (khala#344))
+            (r"(?<!!)\[([^\]]+)\]\(([^()]*(?:\([^()]*\)[^()]*)*)\)", _convert_markdown_link, 0),
             (r"(<(?:[@#!]|(?:https?|mailto|tel):)[^>\n]+>)", lambda m: _ph(m.group(1)), 0),
             (r"^(>+\s)", lambda m: _ph(m.group(0)), re.MULTILINE),
             # Code is already shielded, so only prose <br> becomes a newline (not &lt;br&gt;).

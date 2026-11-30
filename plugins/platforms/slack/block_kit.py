@@ -92,18 +92,10 @@ def _indent_level(spaces: str) -> int:
 # ----------------------------------------------------------------------------
 
 # Order matters: code first (opaque), then links, then emphasis.
-<<<<<<< HEAD
-_INLINE_CODE_RE = re.compile(r"`([^`]+)`")
-_LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\(([^()\s]+(?:\([^()]*\)[^()\s]*)*)\)")
-=======
 # CommonMark code span: group 1 is the backtick run, closed by a run of the same length;
 # group 2 is the raw inner text (read it via ``_inline_code_text``).
 _INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)([^\n]+?)(?<!`)\1(?!`)")
-# A label may hold one level of balanced brackets: ``[posts/[postId]/route.ts](url)``
-# (Next.js / SvelteKit dynamic-route paths) is a link, not literal text.
-_LINK_LABEL = r"\[((?:[^\[\]\n]|\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*\])+)\]"
-_LINK_RE = re.compile(r"(?<!!)" + _LINK_LABEL + r"\(([^()\s]+(?:\([^()]*\)[^()\s]*)*)\)")
->>>>>>> d73db52504 (fix(slack): support CommonMark multi-backtick inline code spans (khala#344))
+_LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\(([^()\s]+(?:\([^()]*\)[^()\s]*)*)\)")
 # Slack mrkdwn autolink: <scheme:target> or <scheme:target|label>.
 _SLACK_LINK_RE = re.compile(
     r"<([a-zA-Z][a-zA-Z0-9+.\-]*:[^>|]+)(?:\|([^>]+))?>"
@@ -1148,25 +1140,15 @@ def heading_marks(node: dict) -> str:
 def link_mrkdwn(url: str, label: str) -> str:
     """mrkdwn link; it has no emphasis inside a label, so bold the whole link instead
     (U+200B before the closing ``*`` as in ``_convert_bold``, since it follows ``>``)."""
-<<<<<<< HEAD
-    clean = re.sub(r"\*\*(.+?)\*\*|__(.+?)__", lambda b: b.group(1) or b.group(2), label)
-    link = f"<{url}|{clean}>"
-    return f"*{link}\u200b*" if clean != label else link
-=======
     code_spans: list[str] = []
     shielded = _INLINE_CODE_RE.sub(
         lambda m: (code_spans.append(mrkdwn_code_span(m)), f"\x00LC{len(code_spans) - 1}\x00")[1],
         label,
     )
-    clean_shielded = _LABEL_BOLD_RE.sub(lambda b: b.group(1) or b.group(2), shielded)
+    clean_shielded = re.sub(r"\*\*(.+?)\*\*|__(.+?)__", lambda b: b.group(1) or b.group(2), shielded)
     clean = re.sub(r"\x00LC(\d+)\x00", lambda m: code_spans[int(m.group(1))], clean_shielded)
-    # The label may already be mrkdwn-escaped (``format_message`` output): unescape first so
-    # ``&lt;!here>`` is not double-escaped to ``&amp;lt;``.
-    unescaped = clean.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
-    escaped_label = _escape_mrkdwn(unescaped)
-    link = f"<{_escape_link_url(url)}|{escaped_label}>"
+    link = f"<{url}|{clean}>"
     return f"*{link}\u200b*" if clean_shielded != shielded else link
->>>>>>> d73db52504 (fix(slack): support CommonMark multi-backtick inline code spans (khala#344))
 
 
 def plan_messages(chunks: list[str], batches: Optional[list[list[Block]]]) -> list[tuple[str, Optional[list[Block]]]]:
