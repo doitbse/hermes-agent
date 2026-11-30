@@ -729,6 +729,39 @@ class TestOrderedListOffsets:
         blocks = render_blocks("1. a\n2. b\n\n- x\n\n1. c")
         assert _ordered_numbers([blocks]) == [1, 2, 1]
 
+    @pytest.mark.parametrize("nums", [("1", "2", "3"), ("1", "1", "1")])
+    def test_blockquote_between_items_keeps_numbering(self, nums):
+        md = "\n".join(
+            f"{n}. Item {k}\n   - detail {k}\n\n> note {k}\n" for k, n in enumerate(nums, 1))
+        blocks = render_blocks(md)
+        assert [_top_ordered(b) for b in blocks if b["elements"][0]["type"] == "rich_text_list"] \
+            == [None, 1, 2]
+        lines = [ln for ln in blocks_fallback_text(blocks).splitlines() if ln[:1].isdigit()]
+        assert lines == ["1. Item 1", "2. Item 2", "3. Item 3"]
+
+    def test_code_block_between_items_keeps_numbering(self):
+        blocks = render_blocks("1. Build\n\n```\nmake\n```\n\n2. Test")
+        assert _ordered_numbers([blocks]) == [1, 2]
+        assert _top_ordered(blocks[-1]) == 1
+
+    def test_explicit_start_number_sets_offset(self):
+        blocks = render_blocks("3. Third item\n4. Fourth item")
+        assert _top_ordered(blocks[0]) == 2
+        assert _ordered_numbers([blocks]) == [3, 4]
+
+    @pytest.mark.parametrize("sep", ["## Next", "Some paragraph text.", "---"])
+    def test_heading_paragraph_or_rule_restarts_numbering(self, sep):
+        blocks = render_blocks(f"1. a\n2. b\n\n{sep}\n\n1. c")
+        assert _ordered_numbers([blocks]) == [1, 2, 1]
+        assert _top_ordered(blocks[-1]) is None
+
+
+def _top_ordered(block):
+    """``offset`` of the first top-level ordered list in ``block`` (None when absent)."""
+    el = next(e for e in block["elements"]
+              if e.get("type") == "rich_text_list" and e.get("style") == "ordered")
+    return el.get("offset")
+
 
 class TestHeadings:
     @pytest.mark.parametrize("hashes, level", [("#", 1), ("##", 2), ("###", 3), ("####", 4),
@@ -828,7 +861,7 @@ class TestBatchFallbackText:
         text = blocks_fallback_text(render_blocks(md))
         assert text.splitlines() == [
             "*Plan*", "Intro para", "• see <https://x.com/d|docs> for <@U1>", "• a &lt; b",
-            "1. third", "2. *fourth*", "> quoted", "```", "code &lt;x&gt;", "```",
+            "3. third", "4. *fourth*", "> quoted", "```", "code &lt;x&gt;", "```",
             "k | v", "one | two",
         ]
 
@@ -853,8 +886,8 @@ class TestPlanMessagesAndCodeLinks:
 
     @pytest.mark.parametrize("md, url, label", [
         ("`<https://example.com|FUSE-2651>`", "https://example.com", "FUSE-2651"),
-        ("`[doitbse/resolve](https://github.com/doitbse/resolve)`",
-         "https://github.com/doitbse/resolve", "doitbse/resolve"),
+        ("`[acme/resolve](https://github.com/acme/resolve)`",
+         "https://github.com/acme/resolve", "acme/resolve"),
     ])
     def test_backtick_wrapped_link_is_clickable_code(self, md, url, label):
         from plugins.platforms.slack.block_kit import _inline_elements
