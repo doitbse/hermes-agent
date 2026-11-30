@@ -487,7 +487,12 @@ def resolve_billing_route(
             provider_name in _GOOGLE_PROVIDER_NAMES
             or host("aiplatform.googleapis.com") or host("generativelanguage.googleapis.com")
         ):
-            snapshot_provider = "google"
+            # Vertex Model Garden serves Anthropic partner models under provider="vertex".
+            snapshot_provider = (
+                "anthropic"
+                if bare.lower().startswith("claude-") or model.lower().startswith("anthropic/") or "/publishers/anthropic" in base
+                else "google"
+            )
         elif provider_name == "fireworks" or host("api.fireworks.ai"):
             snapshot_provider = "fireworks"
     if snapshot_provider:

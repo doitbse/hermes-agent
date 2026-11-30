@@ -969,3 +969,18 @@ def test_anthropic_fast_response_without_a_fast_rate_is_unknown():
     result = estimate_usage_cost("claude-sonnet-4-6", _anthropic_usage("fast"), provider="anthropic")
     assert result.amount_usd is None
     assert result.status == "unknown"
+
+
+@pytest.mark.parametrize("model", ["anthropic/claude-sonnet-5-5", "claude-sonnet-5-5", "anthropic/claude-opus-5-5", "anthropic/claude-haiku-5-5"])
+def test_vertex_claude_partner_models_resolve_anthropic_snapshot_pricing(model):
+    usage = CanonicalUsage(input_tokens=1_000_000, output_tokens=1_000_000)
+    res = estimate_usage_cost(
+        model,
+        usage,
+        provider="vertex",
+        base_url="https://aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/anthropic",
+    )
+    assert res.status == "estimated"
+    assert res.source == "official_docs_snapshot"
+    assert res.amount_usd is not None and res.amount_usd > 0
+
