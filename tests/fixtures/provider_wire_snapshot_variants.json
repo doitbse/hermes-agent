@@ -4474,7 +4474,7 @@
      "thinkingLevel": "low"
     }
    },
-   "max_tokens": 1024,
+   "max_tokens": 65535,
    "messages": [
     {
      "content": "You are a test agent.",
@@ -4538,7 +4538,7 @@
      "thinkingLevel": "low"
     }
    },
-   "max_tokens": 1024,
+   "max_tokens": 65535,
    "messages": [
     {
      "content": "You are a test agent.",
@@ -4597,7 +4597,7 @@
   },
   "provider": "gemini",
   "unset": {
-   "max_tokens": 1024,
+   "max_tokens": 65535,
    "messages": [
     {
      "content": "You are a test agent.",
