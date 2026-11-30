@@ -257,7 +257,7 @@ class TestMultiMessageBlocks:
         await adapter.send("C1", f"{RICH_TABLE_MD}\n\nbetween\n\n{RICH_TABLE_MD}")
         calls = [c.kwargs for c in client.chat_postMessage.await_args_list]
         assert [[b["type"] for b in c["blocks"]] for c in calls] == [
-            ["table", "section"], ["table"]]
+            ["table", "rich_text"], ["table"]]
         assert all("Hermes | ok | table" in c["text"] for c in calls)
 
     @pytest.mark.asyncio
@@ -371,13 +371,16 @@ class TestFormatMessageHtmlLineBreaks:
         assert adapter.format_message("see https://example.com/path<br>2) next") == (
             "see https://example.com/path\n2) next")
 
-    def test_paragraph_section_block_gets_newline(self):
+    def test_paragraph_rich_text_gets_newline(self):
         from plugins.platforms.slack.block_kit import render_blocks
 
         adapter, _ = _make_adapter()
         blocks = render_blocks("see https://example.com/path<br>2) next", mrkdwn_fn=adapter.format_message)
-        assert blocks == [{"type": "section", "text": {
-            "type": "mrkdwn", "text": "see https://example.com/path\n2) next"}}]
+        assert blocks == [{"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": [
+            {"type": "text", "text": "see "},
+            {"type": "link", "url": "https://example.com/path"},
+            {"type": "text", "text": "\n"},
+            {"type": "text", "text": "2) next"}]}]}]
 
     def test_emphasis_spanning_br_wraps_each_line(self):
         adapter, _ = _make_adapter()
