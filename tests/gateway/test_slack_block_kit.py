@@ -1266,3 +1266,109 @@ class TestMultiBacktickCodeSpans:
     def test_br_inside_multi_backtick_code_stays_literal(self):
         out = _fmt()("a<br>b `` x<br>`y` ``")
         assert out == "a\nb `x<br>'y'`"
+
+
+def _all_emoji(o):
+    if isinstance(o, dict):
+        found = [o] if o.get("type") == "emoji" else []
+        return found + [e for v in o.values() for e in _all_emoji(v)]
+    if isinstance(o, list):
+        return [e for v in o for e in _all_emoji(v)]
+    return []
+
+
+def _assert_emoji_schema_valid(blocks):
+    TestEmptyContentGuards._assert_schema_valid(blocks)
+    for e in _all_emoji(blocks):
+        assert set(e) == {"type", "name"}, f"emoji element carries extra keys: {e}"
+
+
+class TestEmojiShortcodes:
+    def test_header_preserves_shortcodes(self):
+        blocks = render_blocks("### :thread: Weekly #bse-resolve review :face_with_monocle:")
+        assert blocks[0] == {
+            "type": "header", "level": 3,
+            "text": {"type": "plain_text", "emoji": True,
+                     "text": ":thread: Weekly #bse-resolve review :face_with_monocle:"}}
+
+    def test_header_strips_markup_but_keeps_literal_delimiters(self):
+        blocks = render_blocks(
+            "### :thumbs_up::skin-tone-2: Heading with snake_case_name, 2 * 3, ~5, "
+            "**bold**, _italic_, ~~strike~~, `code_name`")
+        assert blocks[0]["type"] == "header"
+        assert blocks[0]["text"]["text"] == (
+            ":thumbs_up::skin-tone-2: Heading with snake_case_name, 2 * 3, ~5, "
+            "bold, italic, strike, code_name")
+
+    @pytest.mark.parametrize("md", ["# ***", "# __", "#   "])
+    def test_delimiter_only_heading_emits_no_header(self, md):
+        assert _header_block(md[2:]) is None
+        assert not any(b["type"] == "header" for b in render_blocks(md) or [])
+
+    def test_header_flattens_mentions_and_br(self):
+        assert _header_block("Ping <@U123> in <#C9|x><br>now")["text"]["text"] == (
+            "Ping <@U123> in <#C9> now")
+
+    @pytest.mark.parametrize("name", ["face_with_monocle", "+1", "wave::skin-tone-2"])
+    def test_body_list_quote_table_emit_emoji(self, name):
+        sc = f":{name}:"
+        targets = {
+            "paragraph": render_blocks(f"Looks good {sc} ship it")[0]["elements"][0]["elements"],
+            "bullet": _list_item(f"- done {sc}"),
+            "quote": _quote(f"> said {sc}"),
+            "table": _table_cell(f"ok {sc}"),
+        }
+        for where, els in targets.items():
+            assert {"type": "emoji", "name": name} in els, where
+            assert not any(sc in (e.get("text") or "") for e in els), where
+
+    @pytest.mark.parametrize("md, key", [
+        ("**:face_with_monocle: Bold**", "bold"),
+        ("_:thread: italic_", "italic"),
+        ("~~:x: gone~~", "strike"),
+    ])
+    def test_styled_emoji_has_no_style(self, md, key):
+        els = render_blocks(md)[0]["elements"][0]["elements"]
+        assert "style" not in els[0] and els[0]["type"] == "emoji"
+        assert els[1]["style"] == {key: True}
+
+    def test_heading_with_link_keeps_unstyled_emoji_then_bold_link(self):
+        blocks = render_blocks("### :face_with_monocle: [Review](https://example.com)")
+        assert blocks[0]["elements"][0]["elements"] == [
+            {"type": "emoji", "name": "face_with_monocle"},
+            {"type": "text", "text": " ", "style": {"bold": True}},
+            {"type": "link", "url": "https://example.com", "text": "Review", "style": {"bold": True}},
+        ]
+
+    @pytest.mark.parametrize("md", [
+        "(:white_check_mark:)", "**:face_with_monocle:**", "_:thread:_", "— :face_with_monocle:",
+        ":-1: :100: :8ball: :custom-emoji_1:",
+    ])
+    def test_punctuation_and_emphasis_boundaries_match(self, md):
+        assert _all_emoji(render_blocks(md))
+
+    def test_code_stays_literal(self):
+        blocks = render_blocks("Use `:face_with_monocle:` here\n\n```\n:face_with_monocle:\n```")
+        assert not _all_emoji(blocks)
+        assert blocks[0]["elements"][0]["elements"][1] == {
+            "type": "text", "text": ":face_with_monocle:", "style": {"code": True}}
+        assert blocks[1]["elements"][0]["elements"][0]["text"] == ":face_with_monocle:"
+
+    @pytest.mark.parametrize("md", [
+        "foo:bar:baz", "12:30:00", "urn:ietf:params", "std::vector::push_back", "::foo::",
+        "key:val:", "/:foo:", "https://example.com/:foo:/bar",
+        "[link :face_with_monocle:](https://example.com)",
+    ])
+    def test_non_emoji_colons_untouched(self, md):
+        assert not _all_emoji(render_blocks(md))
+
+    def test_schema_valid_and_fallback_text(self):
+        md = (
+            "# :rocket: Launch\n\n**:face_with_monocle: Bold** and :+1:\n\n"
+            "- :wave::skin-tone-2: hi\n\n> :thread:\n\n| a | b |\n| --- | --- |\n| :x: | y |")
+        blocks = render_blocks(md)
+        _assert_emoji_schema_valid(blocks)
+        assert len(_all_emoji(blocks)) == 5
+        text = blocks_fallback_text(blocks)
+        for sc in (":face_with_monocle:", ":+1:", ":wave::skin-tone-2:", ":thread:", ":x:"):
+            assert sc in text
