@@ -107,7 +107,8 @@ def _parse_pre_llm_call(data: dict[str, Any]) -> Optional[dict[str, Any]]:
     return _parse_context(data)
 
 _RESPONSE_PARSERS: dict[str, Callable[[dict[str, Any]], Optional[dict[str, Any]]]] = {
-    "pre_tool_call": _parse_pre_tool_call, "pre_verify": _parse_pre_verify, "pre_llm_call": _parse_pre_llm_call,
+    "pre_tool_call": _parse_pre_tool_call, "pre_verify": _parse_pre_verify,
+    "before_final": _parse_pre_verify, "pre_llm_call": _parse_pre_llm_call,
 }
 
 

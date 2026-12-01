@@ -810,15 +810,10 @@ class TestHeadings:
         block = _header_block("**See [Docs](https://x.com/d) and <https://y.com|Y> or <https://z.com>**")
         assert block["text"]["text"] == "See Docs and Y or https://z.com"
 
-    def test_heading_with_link_renders_bold_rich_text_keeping_link(self):
+    def test_heading_with_link_is_always_a_header_block(self):
         blocks = render_blocks("## **Status: [tracker](https://x.com/t) _today_**")
-        assert blocks[0]["type"] == "rich_text"
-        assert blocks[0]["elements"][0]["elements"] == [
-            {"type": "text", "text": "Status: ", "style": {"bold": True}},
-            {"type": "link", "url": "https://x.com/t", "text": "tracker", "style": {"bold": True}},
-            {"type": "text", "text": " ", "style": {"bold": True}},
-            {"type": "text", "text": "today", "style": {"bold": True, "italic": True}},
-        ]
+        assert blocks == [{"type": "header", "level": 2,
+                           "text": {"type": "plain_text", "text": "Status: tracker today", "emoji": True}}]
 
 
 class TestBareUrls:
@@ -1332,13 +1327,10 @@ class TestEmojiShortcodes:
         assert "style" not in els[0] and els[0]["type"] == "emoji"
         assert els[1]["style"] == {key: True}
 
-    def test_heading_with_link_keeps_unstyled_emoji_then_bold_link(self):
+    def test_heading_with_link_keeps_emoji_shortcode_in_header(self):
         blocks = render_blocks("### :face_with_monocle: [Review](https://example.com)")
-        assert blocks[0]["elements"][0]["elements"] == [
-            {"type": "emoji", "name": "face_with_monocle"},
-            {"type": "text", "text": " ", "style": {"bold": True}},
-            {"type": "link", "url": "https://example.com", "text": "Review", "style": {"bold": True}},
-        ]
+        assert blocks[0]["type"] == "header"
+        assert blocks[0]["text"]["text"] == ":face_with_monocle: Review"
 
     @pytest.mark.parametrize("md", [
         "(:white_check_mark:)", "**:face_with_monocle:**", "_:thread:_", "— :face_with_monocle:",

@@ -14,6 +14,7 @@ from typing import Any, Optional
 from utils import is_truthy_value
 
 DEFAULT_MAX_VERIFY_NUDGES = 3
+DEFAULT_MAX_BEFORE_FINAL_RETRIES = 2
 
 # Appended to the verification-stop nudge when code lacks fresh evidence. Mirrors
 # the user-facing "clean your work" workflow without adding its own model turn.
@@ -32,6 +33,14 @@ def max_verify_nudges(config: Optional[dict[str, Any]] = None) -> int:
         return max(0, int(_agent_cfg(config).get("max_verify_nudges")))
     except (TypeError, ValueError):
         return DEFAULT_MAX_VERIFY_NUDGES
+
+
+def max_before_final_retries(config: Optional[dict[str, Any]] = None) -> int:
+    """Bound on ``before_final`` rewrite requests per turn (>= 0)."""
+    try:
+        return max(0, int(_agent_cfg(config).get("max_before_final_retries")))
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_BEFORE_FINAL_RETRIES
 
 
 def coding_verify_guidance(config: Optional[dict[str, Any]] = None) -> Optional[str]:
@@ -53,4 +62,11 @@ def _agent_cfg(config: Optional[dict[str, Any]]) -> dict[str, Any]:
     return agent_cfg if isinstance(agent_cfg, dict) else {}
 
 
-__all__ = ["CODING_VERIFY_GUIDANCE", "DEFAULT_MAX_VERIFY_NUDGES", "coding_verify_guidance", "max_verify_nudges"]
+__all__ = [
+    "CODING_VERIFY_GUIDANCE",
+    "DEFAULT_MAX_BEFORE_FINAL_RETRIES",
+    "DEFAULT_MAX_VERIFY_NUDGES",
+    "coding_verify_guidance",
+    "max_before_final_retries",
+    "max_verify_nudges",
+]
