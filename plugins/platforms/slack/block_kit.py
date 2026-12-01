@@ -446,6 +446,10 @@ def validate_slack_markdown(text: str) -> list[str]:
     return violations
 
 
+# Separator between paragraphs merged into one rich_text_section (read-only; copied on use).
+_PARA_SEP: dict[str, Any] = {"type": "text", "text": "\n\n"}
+
+
 def _divider_block() -> Block:
     return {"type": "divider"}
 
@@ -761,7 +765,9 @@ def _split_oversized(block: Block, max_chars: int) -> list[Block]:
                     piece["offset"] = (el.get("offset") or 0) + idx
                 units.append((id(el), piece))
         elif estimate_text_chars(el) > max_chars:
-            units.extend((0, piece) for piece in _split_element_lines(el, max_chars))
+            split = (_split_paragraphs if el.get("type") == "rich_text_section"
+                     else _split_element_lines)
+            units.extend((0, piece) for piece in split(el, max_chars))
         else:
             units.append((0, el))
     groups = _pack([u[1] for u in units], max_chars)
@@ -781,6 +787,46 @@ def _merge_list_pieces(group: list[dict[str, Any]], origin: dict[int, int]) -> l
             merged.append({**el, "elements": list(el.get("elements") or [])} if source else el)
         prev_source = source
     return merged
+
+
+def _split_paragraphs(el: dict[str, Any], max_chars: int) -> list[dict[str, Any]]:
+    """Split a merged multi-paragraph section on its blank-line separators, packing whole
+    paragraphs per piece so no piece starts or ends with a separator. A paragraph over budget is
+    line-split first; its pieces still pack with neighbours (rejoined by ``\\n``) so a batch
+    never holds two flush sections where one would do."""
+    paras: list[list[dict[str, Any]]] = [[]]
+    for child in el.get("elements") or []:
+        if child.get("type") != "text" or "\n\n" not in child.get("text", ""):
+            paras[-1].append(child)
+            continue
+        for j, part in enumerate(re.split(r"\n{2,}", child["text"])):
+            if j:
+                paras.append([])
+            if part:
+                paras[-1].append({**child, "text": part})
+    paras = [p for p in paras if p]
+    if len(paras) < 2:
+        return _split_element_lines(el, max_chars)
+    limit = max(max_chars - 1, 1)  # a rich_text_section costs one extra char
+    units: list[Tuple[str, list[dict[str, Any]]]] = []  # (joiner before, children)
+    for para in paras:
+        if estimate_text_chars(para) <= limit:
+            units.append((_PARA_SEP["text"], para))
+            continue
+        pieces = _split_element_lines({**el, "elements": para}, max_chars)
+        units.extend(
+            ("\n" if k else _PARA_SEP["text"], piece["elements"]) for k, piece in enumerate(pieces))
+    groups: list[list[dict[str, Any]]] = []
+    cost = 0
+    for joiner, children in units:
+        c = estimate_text_chars(children)
+        if groups and cost + len(joiner) + c <= limit:
+            groups[-1] += [{"type": "text", "text": joiner}, *children]
+            cost += len(joiner) + c
+        else:
+            groups.append(list(children))
+            cost = c
+    return [{**el, "elements": g} for g in groups]
 
 
 def _split_element_lines(el: dict[str, Any], max_chars: int) -> list[dict[str, Any]]:
@@ -942,6 +988,7 @@ def _render_markdown(markdown: str, fmt) -> Optional[list[Block]]:
         # Ordered numbering per indent; quotes, code and tables between items continue it,
         # while paragraphs, headings and rules start the next list from 1.
         numbered: dict[int, int] = {}
+        prose: list[Optional[Block]] = [None]  # the last paragraph block, open for merging
 
         def flush_para() -> None:
             if not para:
@@ -953,7 +1000,15 @@ def _render_markdown(markdown: str, fmt) -> Optional[list[Block]]:
                 return
             # rich_text, not a mrkdwn section: Slack folds long sections behind "Show more", and
             # section mrkdwn misses multi-backtick code. Oversized paragraphs are split at batching.
-            blocks.append(_rich_text_block("rich_text_section", _inline_elements(text)))
+            # Slack stacks consecutive rich_text blocks with no gap, so adjacent paragraphs share one
+            # section joined by a blank line; any structural block appended in between ends the run.
+            if blocks and blocks[-1] is prose[0]:
+                section = blocks[-1]["elements"][0]
+                section["elements"] = [
+                    *section["elements"], dict(_PARA_SEP), *_inline_elements(text)]
+                return
+            prose[0] = _rich_text_block("rich_text_section", _inline_elements(text))
+            blocks.append(prose[0])
         while i < n:
             line = lines[i]
 
