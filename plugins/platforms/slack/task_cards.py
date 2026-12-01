@@ -56,6 +56,7 @@ class _NativeTaskCardStream:
     active_label: str = ""
     is_background: bool = False
     label_prefix: str = ""
+    model_label: str = ""  # "gemini-4-neon @ medium"; "" leaves footer and title unchanged
 
 
 def is_task_card_message(msg: Any) -> bool:
@@ -164,7 +165,8 @@ def live_blocks(stream: _NativeTaskCardStream, now: Optional[float] = None) -> t
     if stream.is_background:
         footer = f"🔄 *{_mrkdwn_escape(_background_label(stream))}*   ·   {steps} · {elapsed}   ·   {activity}"
     else:
-        footer = f"⏳ *{steps} · {elapsed}*   ·   {activity}"
+        stats = f"{steps} · {elapsed} · {stream.model_label}" if stream.model_label else f"{steps} · {elapsed}"
+        footer = f"⏳ *{stats}*   ·   {activity}"
     blocks: list[dict[str, Any]] = []
     window = _window_text(tasks)
     if window:
@@ -179,7 +181,8 @@ def folded_title(stream: _NativeTaskCardStream, now: Optional[float] = None) -> 
     steps = _step_str(stream.step_count or len(stream.all_tasks))
     if stream.is_background:
         return f"{_background_label(stream)} finished · {elapsed} · {steps}"[:_TITLE_CHARS]
-    return f"Thought for {elapsed} · {steps}"[:_TITLE_CHARS]
+    model = f" · {stream.model_label}" if stream.model_label else ""
+    return f"Thought for {elapsed} · {steps}{model}"[:_TITLE_CHARS]
 
 
 def markdown_to_rich_text(text: str) -> dict[str, Any]:
