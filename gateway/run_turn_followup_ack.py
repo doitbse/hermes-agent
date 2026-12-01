@@ -98,6 +98,9 @@ def _cancel_abandoned_tasks(owner, tasks, turn_ctx, runner) -> None:
             generation = turn_ctx.run_generation
             if generation is None or runner._is_session_run_current(turn_ctx.session_key, generation):
                 _withdraw_abandoned_prompts(turn_ctx.session_key, _INTERRUPT_REASON_EVICTED)
+        with suppress(Exception):  # follow-ups steered into this turn never settle otherwise (Slack keeps 👀)
+            if steered := runner._take_steered_events(turn_ctx.session_key, turn_ctx.run_generation):
+                runner._retain_background_task(owner.get_loop().create_task(runner._settle_steered_events(steered)))
         if runner._release_running_agent_state(turn_ctx.session_key, run_generation=turn_ctx.run_generation):
             runner._evict_cached_agent(turn_ctx.session_key)
         tts = turn_ctx.streaming_tts_consumer_holder[0]

@@ -39,7 +39,7 @@ from gateway.run_inbound_unauthorized import (
 )
 from gateway.run_turn_setup_guard import (
     DurableCleanupKey, cancel_preagent_setup, drop_turn_marker_attrs, mark_durable_active_turn,
-    pending_setup_busy_notice, run_bounded_durable_cleanup,
+    pending_setup_busy_ack, run_bounded_durable_cleanup,
 )
 from gateway.session import SessionSource, build_session_context, label_shared_sender
 from gateway.turn_lease import TurnLeaseTimeoutError
@@ -870,7 +870,7 @@ class GatewayInboundMixin(
                 processes = chat_process_ids({_quick_key})  # no yield since the release: no later turn's
                 return stopped_reply("gateway.stop.force_stopped_pending", await stop_chat_processes(processes))
             self._hm_merge_pending_for_source(source, _quick_key, event, merge_text=True)  # picked up after start
-            return pending_setup_busy_notice(self, _quick_key, source)
+            return await pending_setup_busy_ack(self, _quick_key, event)
         if self._draining:
             queue_during_drain = self._queue_during_drain_enabled(effective_busy_input_mode)
             if queue_during_drain:
@@ -880,6 +880,8 @@ class GatewayInboundMixin(
                 if queue_during_drain
                 else t("gateway.busy.drain_rejected", action=self._status_action_gerund())
             )
+        # Silent fast path: only a native per-message ack (Slack :eyes:), never a text bubble.
+        await self._busy_native_ack(event, self._delivery_adapter_for(source), effective_busy_input_mode)
         if effective_busy_input_mode == "queue":
             logger.debug("PRIORITY queue follow-up for session %s", _quick_key)
             self._queue_or_replace_pending_event(_quick_key, event)
@@ -1362,7 +1364,7 @@ class GatewayInboundMixin(
         if burst_epoch is not None and burst_epoch != self._route_stop_epoch(_quick_key):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             return True, None  # held at /new, flushed during confirmation, fenced before admission
         note_busy_admitting(event)
-        notice = pending_setup_busy_notice(self, _quick_key, source) if busy else None
+        notice = await pending_setup_busy_ack(self, _quick_key, event) if busy else None
         if notice is None:
             return True, await admit_message(authority, event)
         # Enter admission on this task without yielding to the transport: _route_turn

@@ -58,6 +58,7 @@ def abandon_eyes_reaction(adapter: Any, event: Any) -> None:
         marker = adapter._workspace_message_marker(team_id, ts)
         if marker in adapter._reacting_message_ids:
             adapter._reacting_message_ids.discard(marker)
+            adapter._eyed_message_ids.discard(marker)
             task = loop.create_task(adapter._react(channel, ts, "eyes", team_id, remove=True))
             adapter._background_tasks.add(task)
             task.add_done_callback(adapter._background_tasks.discard)
