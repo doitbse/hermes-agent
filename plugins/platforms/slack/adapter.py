@@ -7309,3 +7309,5 @@ def register(ctx) -> None:
         env_overrides=gateway_env.ENV_OVERRIDES,
         env_enable_credentials=gateway_env.ENV_ENABLE_CREDENTIALS, **gateway_env.AUTHZ,
     )
+    from .heading_gate import before_final
+    ctx.register_hook("before_final", before_final)

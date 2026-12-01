@@ -395,12 +395,55 @@ def _header_block(text: str, level: int = 1) -> Optional[Block]:
 
 
 def _heading_block(text: str, level: int) -> Optional[Block]:
-    """A markdown ATX heading. A header block is plain_text, so a heading carrying a link
-    renders as a bold rich_text line instead, keeping the link clickable."""
-    if not (_LINK_RE.search(text) or _SLACK_LINK_RE.search(text)):
-        return _header_block(text, level=level)
-    inner = text[2:-2] if len(text) > 4 and text.startswith("**") and text.endswith("**") else text
-    return _rich_text_block("rich_text_section", _inline_elements(f"**{inner}**"))
+    """A markdown ATX heading → plain_text ``header`` block. Mentions/links in a heading are
+    flattened to text here; ``validate_slack_markdown`` makes the model rewrite them first."""
+    return _header_block(text, level=level)
+
+
+_HEADING_REJECT = {
+    "channel": "a channel mention",
+    "user": "a user mention",
+    "usergroup": "a user-group mention",
+    "broadcast": "a broadcast (@here/@channel/@everyone)",
+    "link": "a link",
+}
+
+
+def _heading_violations(heading: str) -> list[str]:
+    elements = _inline_elements(heading)
+    found = list(dict.fromkeys(_HEADING_REJECT[e["type"]] for e in elements if e.get("type") in _HEADING_REJECT))
+    reasons = [
+        f"contains {what}, which a Slack header renders as dead plain text; rewrite the heading as plain "
+        "text and move it into the body text below the heading" for what in found
+    ]
+    clean = _flatten_inline(elements).replace("\n", " ").strip()
+    if len(clean) > MAX_HEADER_TEXT:
+        reasons.append(
+            f"is {len(clean)} characters but Slack truncates headers at {MAX_HEADER_TEXT}; shorten it and move "
+            "the detail into the body text"
+        )
+    return reasons
+
+
+def validate_slack_markdown(text: str) -> list[str]:
+    """Headings that cannot render faithfully as a Slack ``header`` block (plain_text, 150 chars):
+    one message per offending heading. Fence tracking is ``_render_markdown``'s (``_skip_fence``)."""
+    violations: list[str] = []
+    lines = (text or "").replace("\r\n", "\n").split("\n")
+    i, n = 0, len(lines)
+    while i < n:
+        fence = _FENCE_RE.match(lines[i])
+        if fence:
+            i = _skip_fence(lines, i, fence)[1]
+            continue
+        hm = _HEADER_RE.match(lines[i])
+        if hm:
+            heading = hm.group(2)
+            violations.extend(
+                f"Line {i + 1} heading {heading!r} {reason}." for reason in _heading_violations(heading)
+            )
+        i += 1
+    return violations
 
 
 def _divider_block() -> Block:
@@ -875,6 +918,19 @@ def blocks_fallback_text(blocks: list[Block]) -> str:
     return "\n".join(lines).strip()
 
 
+def _skip_fence(lines: list[str], i: int, fence: re.Match) -> Tuple[list[str], int]:
+    """Body of the fence opened at ``lines[i]`` (dedented to the opener) and the index after its
+    closing fence; an unclosed fence runs to the end."""
+    indent, marker = len(fence.group(1)), fence.group(2)
+    body: list[str] = []
+    i += 1
+    while i < len(lines) and not lines[i].lstrip().startswith(marker):
+        ln = lines[i]
+        body.append(ln[min(indent, len(ln) - len(ln.lstrip())):])
+        i += 1
+    return body, i + 1
+
+
 def _render_markdown(markdown: str, fmt) -> Optional[list[Block]]:
     """Render ``markdown`` to one flat block list (no message limits applied)."""
     try:
@@ -911,15 +967,7 @@ def _render_markdown(markdown: str, fmt) -> Optional[list[Block]]:
             fence = _FENCE_RE.match(line)
             if fence:
                 flush_para()
-                indent, marker = len(fence.group(1)), fence.group(2)
-                body: list[str] = []
-                i += 1
-                while i < n and not lines[i].lstrip().startswith(marker):
-                    # Strip up to the opening fence's indentation from body lines.
-                    ln = lines[i]
-                    body.append(ln[min(indent, len(ln) - len(ln.lstrip())):])
-                    i += 1
-                i += 1  # consume closing fence
+                body, i = _skip_fence(lines, i, fence)
                 blocks.append(_preformatted_block("\n".join(body)))
                 continue
 

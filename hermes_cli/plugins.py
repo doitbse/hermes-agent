@@ -122,7 +122,12 @@ VALID_HOOKS: set[str] = {
     # pre_verify: once per turn when the agent edited code and is about to verify/finish. Return
     # {"action": "continue", "message"} (or Claude-Code Stop {"decision": "block", "reason"}) to keep
     # going; anything else finishes. Bounded by agent.max_verify_nudges.
-    "pre_verify", "pre_api_request", "post_api_request", "api_request_error",
+    "pre_verify",
+    # before_final: every non-empty, non-silent final text answer, before it ships. Kwargs: response,
+    # platform, session_id, model, attempt, max_attempts, is_subagent. Same continue directive as
+    # pre_verify; the rejected draft stays in model context but is never shown. Bounded by
+    # agent.max_before_final_retries (default 2), then the answer ships as-is.
+    "before_final", "pre_api_request", "post_api_request", "api_request_error",
     # pre/post_auxiliary_call: once per physical provider attempt of an auxiliary LLM call
     # (agent/auxiliary_hooks.py — titling, compression, MoA, vision, approval, ...). Same payload
     # shape as pre/post_api_request plus ``aux_task``; distinct events so turn-scoped
@@ -1335,17 +1340,7 @@ def _dispatch_pre_tool_call_hooks(
     return (block_msg, details.modified_args)
 
 
-def get_pre_verify_continue_message(
-    *, session_id: str = "", platform: str = "", model: str = "", coding: bool = False,
-    attempt: int = 0, final_response: str = "", changed_paths: Optional[list[str]] = None,
-) -> Optional[str]:
-    """Check ``pre_verify`` hooks for ``{"action": "continue", "message"}`` (or Claude-Code Stop
-    ``{"decision": "block", "reason"}``) to keep the turn going; first non-empty message wins, any
-    other return lets the turn finish. ``coding``/``attempt`` let hooks scope and self-throttle."""
-    hook_results = invoke_hook(
-        "pre_verify", session_id=session_id, platform=platform, model=model, coding=coding,
-        attempt=attempt, final_response=final_response, changed_paths=list(changed_paths or []),
-    )
+def _first_continue_message(hook_results: list[Any]) -> Optional[str]:
     for result in hook_results:
         if not isinstance(result, dict):
             continue
@@ -1354,6 +1349,31 @@ def get_pre_verify_continue_message(
         if action in ("continue", "block") and isinstance(message, str) and message.strip():
             return message.strip()
     return None
+
+
+def get_pre_verify_continue_message(
+    *, session_id: str = "", platform: str = "", model: str = "", coding: bool = False,
+    attempt: int = 0, final_response: str = "", changed_paths: Optional[list[str]] = None,
+) -> Optional[str]:
+    """Check ``pre_verify`` hooks for ``{"action": "continue", "message"}`` (or Claude-Code Stop
+    ``{"decision": "block", "reason"}``) to keep the turn going; first non-empty message wins, any
+    other return lets the turn finish. ``coding``/``attempt`` let hooks scope and self-throttle."""
+    return _first_continue_message(invoke_hook(
+        "pre_verify", session_id=session_id, platform=platform, model=model, coding=coding,
+        attempt=attempt, final_response=final_response, changed_paths=list(changed_paths or []),
+    ))
+
+
+def get_before_final_continue_message(
+    *, response: str, platform: str = "", session_id: str = "", model: str = "",
+    attempt: int = 0, max_attempts: int = 0, is_subagent: bool = False,
+) -> Optional[str]:
+    """Check ``before_final`` hooks for a continue directive (same shapes as ``pre_verify``);
+    first non-empty message sends the draft back for a rewrite."""
+    return _first_continue_message(invoke_hook(
+        "before_final", response=response, platform=platform, session_id=session_id, model=model,
+        attempt=attempt, max_attempts=max_attempts, is_subagent=is_subagent,
+    ))
 
 
 def get_plugin_error_classification(

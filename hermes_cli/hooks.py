@@ -119,6 +119,10 @@ _DEFAULT_PAYLOADS = {
         "attempt": 0, "final_response": "All done — the change is applied.",
         "changed_paths": ["src/app.tsx"],
     },
+    "before_final": {
+        "response": "All done — the change is applied.", "platform": "cli", "session_id": "test-session",
+        "model": "gpt-4", "attempt": 0, "max_attempts": 2, "is_subagent": False,
+    },
     "on_session_start": {"session_id": "test-session"},
     "on_session_open": {"session_id": "test-session", "platform": "cli", "reason": "create"},
     "on_session_end": {

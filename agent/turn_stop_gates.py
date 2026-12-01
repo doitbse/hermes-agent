@@ -1,9 +1,10 @@
 """Text-response stop gates for the conversation turn loop.
 
-When the model stops with a text answer, four gates may instead append the answer as an
+When the model stops with a text answer, five gates may instead append the answer as an
 interim row plus a user-role nudge and continue the turn: late language-server verdicts on this
 turn's edits (a durable row, see ``_late_lsp_verdicts``), verify-on-stop (#65919),
-the ``pre_verify`` plugin hook after code edits, and the kanban worker terminal-tool guard.
+the ``pre_verify`` plugin hook after code edits, the ``before_final`` plugin hook (its rejected
+draft is hidden, never emitted), and the kanban worker terminal-tool guard.
 Each keeps the candidate answer as a budget-exhaustion fallback
 (``pending_verification_response``) and clears ``final_response`` so the finalizer can tell
 this gate from error exits (#61631). Nothing here imports ``agent.conversation_loop`` at
@@ -77,6 +78,32 @@ def _pre_verify_nudge(agent, final_response, attempt: int) -> Optional[str]:
     return None
 
 
+def _before_final_nudge(agent, final_response, attempt: int) -> Optional[str]:
+    """A registered ``before_final`` hook may send any non-empty, non-silent final text back for a
+    rewrite; bounded by ``agent.max_before_final_retries`` (default 2), then the answer ships."""
+    text = final_response if isinstance(final_response, str) else ""
+    if not text.strip():
+        return None
+    try:
+        from gateway.response_filters import is_intentional_silence_response
+        from agent.verify_hooks import max_before_final_retries
+        from hermes_cli.lifecycle import has_hook
+        from hermes_cli.plugins import get_before_final_continue_message
+
+        max_attempts = max_before_final_retries()
+        if attempt >= max_attempts or not has_hook("before_final") or is_intentional_silence_response(text):
+            return None
+        platform = str(getattr(agent, "platform", "") or "")
+        return get_before_final_continue_message(
+            response=text, platform=platform, session_id=getattr(agent, "session_id", None) or "",
+            model=getattr(agent, "model", "") or "", attempt=attempt, max_attempts=max_attempts,
+            is_subagent=platform == "subagent" or (getattr(agent, "_delegate_depth", 0) or 0) > 0,
+        )
+    except Exception:
+        logger.debug("before_final hook check failed", exc_info=True)
+    return None
+
+
 def _kanban_stop_nudge(agent, messages) -> Optional[str]:
     """Workers must end with a terminal board tool (kanban_complete / kanban_block /
     kanban_request_review / kanban_request_changes); a narrated stop is recorded
@@ -136,7 +163,7 @@ def apply_stop_gates(
     conversation_history: Any, pending_verification_response: Any,
     pending_verification_response_previewed: Any,
 ) -> StopGateVerdict:
-    """Run verify-on-stop → pre_verify hook → kanban stop guard, in that order. Nudges
+    """Run late LSP → verify-on-stop → pre_verify → before_final → kanban stop guard, in that order. Nudges
     are user-role rows appended only after the assistant answer row, so role alternation
     holds. Hook lookups are imported lazily from their origin modules (tests patch them
     there)."""
@@ -197,6 +224,23 @@ def apply_stop_gates(
         )
         verdict = _continue(_verify_nudge2, "_pre_verify_synthetic")
         logger.debug("pre_verify nudge issued (attempt %d)", agent._pre_verify_nudges)
+        return verdict
+
+    _bf_attempt = getattr(agent, "_before_final_retries", 0)
+    _bf_nudge = _before_final_nudge(agent, final_response, _bf_attempt)
+    if _bf_nudge:
+        agent._before_final_retries = _bf_attempt + 1
+        final_msg["finish_reason"] = "before_final_continue"
+        # The rejected draft stays in model context (display_kind never reaches the wire) but is
+        # not emitted as an interim nor shown on history loads: the user only gets the rewrite.
+        final_msg["display_kind"] = "hidden"
+        append_message(messages, final_msg)
+        try:
+            agent._flush_messages_to_session_db(messages, conversation_history)
+        except Exception:
+            logger.debug("before_final draft flush failed", exc_info=True)
+        verdict = _continue(_bf_nudge, "_before_final_synthetic")
+        logger.debug("before_final retry issued (attempt %d)", agent._before_final_retries)
         return verdict
 
     _kanban_nudge = _kanban_stop_nudge(agent, messages)
