@@ -831,6 +831,8 @@ class GatewayBusySessionMixin:
         turn = self._session_state(session_key).turn
         if turn.agent is not running_agent:
             return None
+        if event is not turn.event and event not in turn.steered_events:
+            turn.steered_events.append(event)  # its adapter ack settles when this turn ends
         running = turn.running_event()  # a drained queued follow-up's event, else the opener's
         if running is not None:
             running.clear_turn_origin()  # a person's input joined it: no longer only a Hermes wake's
@@ -1043,6 +1045,11 @@ class GatewayBusySessionMixin:
             logger.debug("Busy ack suppressed for session %s", session_key)
             return  # input still processed, just no ack sent
 
+        # A native per-message ack (Slack :eyes:) replaces the text ack and is never debounced:
+        # every follow-up gets its own marker.
+        if await self._busy_native_ack(event, adapter, effective_mode):
+            return
+
         # Debounce (30s) before the config-heavy display lookup.
         now = time.time()
         if now - (_busy_state.turn.busy_ack_ts if _busy_state else 0) < 30:
@@ -1060,6 +1067,22 @@ class GatewayBusySessionMixin:
             demoted_for_compression=_steer.demoted_for_compression,
         )
         await self._send_busy_ack_reply(event, adapter, message)
+
+    @staticmethod
+    async def _busy_native_ack(event: MessageEvent, adapter, mode: str) -> bool:
+        """``adapter.on_busy_message_ack``; True when the adapter acknowledged *event* itself. Never
+        for a bot-authored message (same rule as the text ack)."""
+        from gateway.bot_peer_notices import automatic_notices_allowed
+        if os.environ.get("HERMES_GATEWAY_BUSY_ACK_ENABLED", "true").lower() != "true":
+            return False
+        hook = getattr(adapter, "on_busy_message_ack", None)
+        if hook is None or getattr(event, "internal", False) or not automatic_notices_allowed(event.source):
+            return False
+        try:
+            return bool(await hook(event, mode=mode))
+        except Exception:
+            logger.debug("on_busy_message_ack failed", exc_info=True)
+            return False
 
     # Slash name → handler method is ``_handle_<name>_command`` (``-`` → ``_``) except these.
     _COMMAND_HANDLER_ALIASES = {"bg": "_handle_background_command", "sethome": "_handle_set_home_command"}

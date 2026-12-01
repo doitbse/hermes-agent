@@ -3390,6 +3390,18 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     async def on_processing_start(self, event: MessageEvent) -> None:
         """Hook called when background processing begins."""
 
+    async def on_busy_message_ack(self, event: MessageEvent, *, mode: str = "") -> bool:
+        """Acknowledge a follow-up that arrived while its session's turn is busy (``mode`` is the
+        effective busy mode: queue/steer/interrupt/setup). True means the adapter acknowledged it
+        natively (e.g. a reaction) and the gateway skips its text busy-ack; it is called on every
+        busy follow-up, undebounced. Default: False (the text ack applies)."""
+        return False
+
+    async def on_busy_message_settled(self, event: MessageEvent) -> None:
+        """A follow-up acknowledged by :meth:`on_busy_message_ack` was folded into a running turn
+        (steer/redirect) and that turn has now ended: clear the native acknowledgement. Queued
+        follow-ups settle through ``on_processing_complete`` instead."""
+
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         """Hook called when background processing completes. Default: opt-in reaction ack — with
         ``_OK_EMOJI``/``_FAIL_EMOJI`` set and ``_add_reaction``/``_remove_reaction`` present, swap

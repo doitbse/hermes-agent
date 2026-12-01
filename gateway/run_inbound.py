@@ -30,7 +30,7 @@ from gateway.run_inbound_hooks import GatewayInboundHooksMixin
 from gateway.run_inbound_moa import GatewayInboundMoaMixin
 from gateway.run_inbound_transcription import GatewayInboundTranscriptionMixin
 from gateway.run_plugin_injection import GatewayPluginInjectionMixin
-from gateway.run_turn_setup_guard import cancel_preagent_setup, pending_setup_busy_notice
+from gateway.run_turn_setup_guard import cancel_preagent_setup, pending_setup_busy_ack
 from gateway.run_inbound_unauthorized import (
     UnauthorizedOwnerNotifier, pairing_code_reply, pairing_profile_arg, pairing_rate_limited_reply,
     unauthorized_owner_hint,
@@ -881,7 +881,7 @@ class GatewayInboundMixin(
                 logger.info("HARD STOP (pending) for session %s — sentinel cleared", _quick_key)
                 return EphemeralReply(t("gateway.stop.force_stopped_pending"))
             self._hm_merge_pending_for_source(source, _quick_key, event, merge_text=True)  # picked up after start
-            return pending_setup_busy_notice(self, _quick_key, source)
+            return await pending_setup_busy_ack(self, _quick_key, event)
         if self._draining:
             queue_during_drain = self._queue_during_drain_enabled(effective_busy_input_mode)
             if queue_during_drain:
@@ -891,6 +891,8 @@ class GatewayInboundMixin(
                 if queue_during_drain
                 else t("gateway.busy.drain_rejected", action=self._status_action_gerund())
             )
+        # Silent fast path: only a native per-message ack (Slack :eyes:), never a text bubble.
+        await self._busy_native_ack(event, self._delivery_adapter_for(source), effective_busy_input_mode)
         if effective_busy_input_mode == "queue":
             logger.debug("PRIORITY queue follow-up for session %s", _quick_key)
             self._queue_or_replace_pending_event(_quick_key, event)
@@ -1348,7 +1350,7 @@ class GatewayInboundMixin(
             from gateway.run_inbound_transcription import hand_prepared_voice_to_turn
             await asyncio.to_thread(hand_prepared_voice_to_turn, event)
         note_busy_admitting(event)
-        notice = pending_setup_busy_notice(self, _quick_key, source) if busy else None
+        notice = await pending_setup_busy_ack(self, _quick_key, event) if busy else None
         if notice is not None:  # sent now: the admission below waits until this follow-up has run
             await self._send_busy_ack_reply(event, self._delivery_adapter_for(source), notice)
         return True, await admit_message(authority, event)

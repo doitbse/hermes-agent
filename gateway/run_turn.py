@@ -1639,6 +1639,27 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 if inspect.isawaitable(_bg_result):
                     await _bg_result
 
+    def _take_steered_events(self, session_key: str, run_generation: Optional[int]) -> list:
+        """Pop the follow-ups steered into this run's turn, when this generation still owns the slot."""
+        state = self._peek_session_state(session_key)
+        if state is None or (run_generation is not None
+                             and not self._is_session_run_current(session_key, run_generation)):
+            return []
+        steered, state.turn.steered_events = state.turn.steered_events, []
+        return steered
+
+    async def _settle_steered_events(self, events: list) -> None:
+        """The turn a steered follow-up joined has ended: let its own adapter clear its ack."""
+        for event in events:
+            adapter = self._intake_adapter_for(event.source)
+            settle = getattr(adapter, "on_busy_message_settled", None)
+            if settle is None:
+                continue
+            try:
+                await settle(event)
+            except Exception:
+                logger.debug("on_busy_message_settled failed", exc_info=True)
+
     async def _run_agent_queued_followup(
         self, turn_ctx: TurnContext, adapter: Any, pending: Optional[str], pending_event: Any,
         response: Any, result: Any, stream_task: Any,
@@ -1855,9 +1876,11 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
         tracking_task.cancel()
         if session_key:
+            steered = self._take_steered_events(session_key, turn_ctx.run_generation)
             # Release the slot only if this run's generation still owns it (/stop or /new may have
             # installed its own state).
             self._release_running_agent_state(session_key, run_generation=turn_ctx.run_generation)
+            await self._settle_steered_events(steered)
         if self._draining:
             self._update_runtime_status("draining")
 

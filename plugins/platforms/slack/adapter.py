@@ -1118,6 +1118,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         # never reached the session. Keys follow the thread session-key scoping. See #63530.
         self._thread_rehydration_checked: set = set()
         self._reacting_message_ids: set = set()
+        # Markers whose :eyes: is already on (a busy follow-up acked on arrival): the queued drain's
+        # on_processing_start must not re-add it.
+        self._eyed_message_ids: set = set()
         # Active Assistant statuses by (team_id, channel_id, thread_ts) so cleanup
         # can't clear an overlapping Slack Connect workspace; evicted oldest-thread-first.
         self._active_status_threads: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -3247,29 +3250,61 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         return (ts, team_id, marker) if ts and marker in self._reacting_message_ids else None
 
     async def on_processing_start(self, event: MessageEvent) -> None:
-        """Add an in-progress reaction when message processing begins."""
+        """Add an in-progress reaction when message processing begins (once per message)."""
         target = self._reacting_target(event)
         if target is None:
             return
-        ts, team_id, _marker = target
+        ts, team_id, marker = target
         channel_id = getattr(event.source, "chat_id", None)
-        if channel_id:
-            await self._react(channel_id, ts, "eyes", team_id, remove=False)
+        if channel_id and marker not in self._eyed_message_ids:
+            if await self._react(channel_id, ts, "eyes", team_id, remove=False):
+                self._eyed_message_ids.add(marker)
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
-        """Swap the in-progress reaction for a final success/failure reaction."""
+        """Clear the in-progress reaction; a failure leaves :x:. Success adds nothing: in a
+        multi-turn thread a checkmark on each trigger message is noise."""
         target = self._reacting_target(event)
         if target is None:
             return
         ts, team_id, marker = target
         self._reacting_message_ids.discard(marker)
+        self._eyed_message_ids.discard(marker)
         channel_id = getattr(event.source, "chat_id", None)
         if not channel_id:
             return
         await self._react(channel_id, ts, "eyes", team_id, remove=True)
-        final = {ProcessingOutcome.SUCCESS: "white_check_mark", ProcessingOutcome.FAILURE: "x"}
-        if outcome in final:
-            await self._react(channel_id, ts, final[outcome], team_id, remove=False)
+        if outcome == ProcessingOutcome.FAILURE:
+            await self._react(channel_id, ts, "x", team_id, remove=False)
+
+    async def on_busy_message_ack(self, event: MessageEvent, *, mode: str = "") -> bool:
+        """React :eyes: on a follow-up that arrived mid-turn (any thread reply, mentioned or not)
+        instead of a text busy-ack, and track it so its completion or settle clears it."""
+        ts = getattr(event, "message_id", None)
+        channel_id = getattr(event.source, "chat_id", None)
+        if not (ts and channel_id and self._reactions_enabled()):
+            return False
+        team_id = str(getattr(event.source, "scope_id", "") or "")
+        marker = self._workspace_message_marker(team_id, ts)
+        self._track_reacting_message(team_id, ts)
+        if marker in self._eyed_message_ids:
+            return True
+        if not await self._react(channel_id, ts, "eyes", team_id, remove=False):
+            return False
+        self._eyed_message_ids.add(marker)
+        self._evict_oldest_by_ts(self._eyed_message_ids, self._REACTING_MESSAGE_IDS_MAX)
+        return True
+
+    async def on_busy_message_settled(self, event: MessageEvent) -> None:
+        """A steered follow-up's turn ended: remove its :eyes: (no completion mark)."""
+        target = self._reacting_target(event)
+        if target is None:
+            return
+        ts, team_id, marker = target
+        self._reacting_message_ids.discard(marker)
+        self._eyed_message_ids.discard(marker)
+        channel_id = getattr(event.source, "chat_id", None)
+        if channel_id:
+            await self._react(channel_id, ts, "eyes", team_id, remove=True)
 
     # ----- User identity resolution -----
 

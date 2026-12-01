@@ -2941,8 +2941,8 @@ class TestReactions:
 
         add_calls = adapter._app.client.reactions_add.call_args_list
         remove_calls = adapter._app.client.reactions_remove.call_args_list
-        assert len(add_calls) == 2
-        assert add_calls[1].kwargs["name"] == "white_check_mark"
+        # Success clears :eyes: and stamps nothing (no :white_check_mark:).
+        assert len(add_calls) == 1
         assert len(remove_calls) == 1
         assert remove_calls[0].kwargs["name"] == "eyes"
 

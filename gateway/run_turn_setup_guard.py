@@ -192,3 +192,15 @@ def pending_setup_busy_notice(runner, session_key: str, source) -> Optional[str]
         return None
     state.turn.busy_ack_ts = now
     return t("gateway.busy.setup_waiting", minutes=max(1, int(age // 60)))
+
+
+async def pending_setup_busy_ack(runner, session_key: str, event) -> Optional[str]:
+    """:func:`pending_setup_busy_notice` behind the adapter's native busy ack: a follow-up the
+    adapter acknowledged itself (Slack :eyes:, undebounced, even during fresh setup) gets no text
+    notice. Only while the session's turn is still in setup; otherwise the busy path acks."""
+    from gateway.run import _AGENT_PENDING_SENTINEL
+    state = runner._peek_session_state(session_key)
+    if (state is not None and state.turn.agent is _AGENT_PENDING_SENTINEL
+            and await runner._busy_native_ack(event, runner._delivery_adapter_for(event.source), "setup")):
+        return None
+    return pending_setup_busy_notice(runner, session_key, event.source)
