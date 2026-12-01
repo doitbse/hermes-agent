@@ -590,3 +590,56 @@ def _turn_ctx(reply_expected, *, is_bot=False):
 def test_silent_turn_exit_prediction_matches_delivery_verdict(response, reply_expected, allow, is_bot, expected):
     runner = _silence_predictor(allow)
     assert runner._run_agent_is_allowed_silence(response, _turn_ctx(reply_expected, is_bot=is_bot)) is expected
+
+
+# ---------------------------------------------------------------------------
+# Model label: primary model + reasoning effort in the footer and folded title
+# ---------------------------------------------------------------------------
+
+from plugins.platforms.slack import task_cards  # noqa: E402
+from plugins.platforms.slack.task_cards import _NativeTaskCardStream  # noqa: E402
+
+
+def _stream(model_label="", *, background=False, steps=34, started=0.0):
+    stream = _NativeTaskCardStream(team_id="T1", channel="C1", thread_ts="100.1",
+                                   is_background=background, model_label=model_label)
+    stream.started_at, stream.step_count = started, steps
+    return stream
+
+
+def test_live_footer_with_and_without_model_label():
+    blocks, _ = task_cards.live_blocks(_stream("gemini-4-neon @ medium"), now=248.0)
+    assert block_texts(blocks)[-1] == "⏳ *34 steps · 4m 8s · gemini-4-neon @ medium*   ·   Thinking..."
+    blocks, fallback = task_cards.live_blocks(_stream(), now=248.0)
+    assert block_texts(blocks)[-1] == "⏳ *34 steps · 4m 8s*   ·   Thinking..."
+    assert fallback == "34 steps · 4m 8s"
+
+
+def test_folded_title_with_and_without_model_label():
+    assert task_cards.folded_title(_stream("gemini-4-neon @ medium", steps=53), now=436.0) == (
+        "Thought for 7m 16s · 53 steps · gemini-4-neon @ medium")
+    assert task_cards.folded_title(_stream(steps=53), now=436.0) == "Thought for 7m 16s · 53 steps"
+    assert len(task_cards.folded_title(_stream("m" * 400), now=1.0)) == task_cards._TITLE_CHARS
+
+
+@pytest.mark.asyncio
+async def test_metadata_model_label_reaches_footer_and_fold(monkeypatch):
+    adapter, client = make_adapter(monkeypatch)
+    meta = {**META, "model_label": "claude-opus-5-5 @ high"}
+    tasks = [{"id": "call-1", "kind": "tool", "title": "terminal - ls", "status": "in_progress"}]
+    assert (await adapter.send_native_task_card_progress("C1", tasks, metadata=meta)).success
+    _window, footer = block_texts(client.chat_postMessage.await_args.kwargs["blocks"])
+    assert " · claude-opus-5-5 @ high*" in footer
+    await adapter.stop_native_task_card_progress("C1", metadata=meta)
+    (plan,) = client.chat_update.await_args.kwargs["blocks"]
+    assert plan["title"].endswith("· 1 step · claude-opus-5-5 @ high")
+
+
+@pytest.mark.asyncio
+async def test_background_card_ignores_model_label(monkeypatch):
+    adapter, client = make_adapter(monkeypatch)
+    tasks = [{"id": "call-1", "kind": "tool", "title": "terminal - ls", "status": "in_progress"}]
+    await adapter.send_native_task_card_progress(
+        "C1", tasks, metadata={**META, "model_label": "gemini-4-neon"}, stream_suffix=":bg:x")
+    _window, footer = block_texts(client.chat_postMessage.await_args.kwargs["blocks"])
+    assert "gemini-4-neon" not in footer
