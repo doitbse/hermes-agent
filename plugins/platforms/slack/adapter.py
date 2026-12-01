@@ -2106,6 +2106,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 is_background=bool(stream_suffix), label_prefix=background_label)
             # No await between lookup and assignment, so racers share this lock.
             self._native_task_card_streams[key] = stream
+        self._apply_task_card_model_label(stream, metadata)
         async with stream.lock:
             if stream.stopped:
                 return SendResult(success=False, error="Progress stream already stopped")
@@ -2178,7 +2179,15 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             return
         stream = self._native_task_card_streams.get(key)
         if stream is not None:
+            self._apply_task_card_model_label(stream, metadata)
             await self._stop_native_task_card_stream(key, stream, delete=delete)
+
+    @staticmethod
+    def _apply_task_card_model_label(stream: _NativeTaskCardStream, metadata: Optional[dict[str, Any]]) -> None:
+        """Foreground cards show the turn's model label (gateway ``model_label`` metadata)."""
+        label = str((metadata or {}).get("model_label") or "")
+        if label and not stream.is_background:
+            stream.model_label = label
 
     def _suppressed_ignored(self, chat_id: str, what: str, *, level: int = logging.WARNING) -> bool:
         """True (after logging) when ``chat_id`` is a configured ignored channel."""

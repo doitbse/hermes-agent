@@ -162,6 +162,32 @@ def _thinking_cards_enabled(adapter) -> bool:
     return thinking_cards_enabled(adapter)
 
 
+_NO_EFFORT = ("", "none", "off")
+
+
+def format_model_label(model: Any, effort: Any = None) -> str:
+    """Task-card model label: the model without its provider prefix, ``@ effort`` when reasoning
+    has one (``google/gemini-4-neon`` + ``medium`` -> ``gemini-4-neon @ medium``); "" without a model."""
+    short = str(model or "").strip().rsplit("/", 1)[-1]
+    if not short:
+        return ""
+    effort = str(effort or "").strip().lower()
+    return f"{short} @ {effort}" if effort not in _NO_EFFORT else short
+
+
+def turn_model_label(agent: Any) -> str:
+    """:func:`format_model_label` for the turn's running agent: ``agent.model`` (a session
+    ``model_override`` is already applied to it) and the effort in its per-turn
+    ``reasoning_config`` (``{"enabled": False}`` means none)."""
+    if agent is None:
+        return ""
+    reasoning = getattr(agent, "reasoning_config", None)
+    effort = getattr(agent, "reasoning_effort", None)
+    if isinstance(reasoning, dict):
+        effort = None if reasoning.get("enabled") is False else (reasoning.get("effort") or effort)
+    return format_model_label(getattr(agent, "model", None), effort)
+
+
 class GatewayTurnProgressMixin:
     # thinking_task_cards state, armed per turn by ``_arm_thinking_cards`` (agent thread).
     _thoughts: Optional[ThoughtAccumulator] = None
@@ -539,7 +565,7 @@ class GatewayTurnProgressMixin:
         if not st.native_failed:
             result = await st.adapter.send_native_task_card_progress(
                 chat_id=ctx.source.chat_id, tasks=st.visible_tasks(), title=t("gateway.progress.task_card_title"),
-                reply_to=ctx._progress_reply_to, metadata=ctx._progress_metadata, fallback_text=st.fallback_text(),
+                reply_to=ctx._progress_reply_to, metadata=self._task_card_metadata(), fallback_text=st.fallback_text(),
             )
             if getattr(result, "success", False):
                 return
@@ -607,6 +633,13 @@ class GatewayTurnProgressMixin:
             logger.debug("Slack native progress queue drain failed", exc_info=True)
         return changed
 
+    def _task_card_metadata(self) -> Optional[dict]:
+        """Progress metadata plus ``model_label`` (the running agent's model and effort) for the
+        task card's footer and folded title; unchanged when the turn has no model yet."""
+        ctx = self._ctx
+        label = turn_model_label(ctx.agent_holder[0] if ctx.agent_holder else None)
+        return {**(ctx._progress_metadata or {}), "model_label": label} if label else ctx._progress_metadata
+
     async def _send_native_task_card_progress(self, adapter) -> None:
         """Drain progress into native cards; supported destinations retain editable fallback.
         Unsupported destinations and egress refusals suppress publication, never finalization.
@@ -633,7 +666,7 @@ class GatewayTurnProgressMixin:
             if hasattr(adapter, "stop_native_task_card_progress"):
                 # Best-effort on the turn-cleanup path: an escaping transport exception would skip
                 # final-delivery logic (cleanup awaits catch only CancelledError).
-                stop_kwargs = {"reply_to": ctx._progress_reply_to, "metadata": ctx._progress_metadata}
+                stop_kwargs = {"reply_to": ctx._progress_reply_to, "metadata": self._task_card_metadata()}
                 if getattr(ctx, "_silent_turn_exit", False):
                     stop_kwargs["delete"] = True  # only passed when set: older adapters lack the kwarg
                 try:
