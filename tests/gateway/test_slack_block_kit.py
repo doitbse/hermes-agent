@@ -700,7 +700,8 @@ class TestRichTextMessageBudget:
             b["elements"][0]["elements"][0]["text"] for batch in batches for b in batch) == line
 
     def test_more_than_fifty_blocks_split_into_batches(self):
-        md = "\n\n".join(f"paragraph {i}" for i in range(MAX_BLOCKS + 10))
+        # Blank-line-separated quotes stay separate blocks (paragraphs would merge into one).
+        md = "\n\n".join(f"> quote {i}" for i in range(MAX_BLOCKS + 10))
         batches = render_block_batches(md)
         assert [len(b) for b in batches] == [MAX_BLOCKS, 10]
         assert render_blocks(md) is None
@@ -1364,3 +1365,114 @@ class TestEmojiShortcodes:
         text = blocks_fallback_text(blocks)
         for sc in (":face_with_monocle:", ":+1:", ":wave::skin-tone-2:", ":thread:", ":x:"):
             assert sc in text
+
+
+_SEP = {"type": "text", "text": "\n\n"}
+
+
+def _sections(block):
+    """The single rich_text_section of a paragraph block."""
+    assert block["type"] == "rich_text"
+    (section,) = block["elements"]
+    assert section["type"] == "rich_text_section"
+    return section
+
+
+def _section_text(section):
+    return "".join(
+        e.get("text") or (f":{e['name']}:" if e["type"] == "emoji" else f"<{e['type']}>")
+        for e in section["elements"])
+
+
+class TestConsecutiveParagraphsMerge:
+    """Slack stacks consecutive rich_text blocks with no vertical gap, so adjacent paragraphs
+    share one rich_text_section joined by a blank-line text element (#373 / #355)."""
+
+    def test_two_paragraphs_merge_into_one_section(self):
+        blocks = render_blocks("First paragraph.\n\nSecond paragraph.")
+        assert _types(blocks) == ["rich_text"]
+        assert _sections(blocks[0])["elements"] == [
+            {"type": "text", "text": "First paragraph."},
+            _SEP,
+            {"type": "text", "text": "Second paragraph."},
+        ]
+
+    def test_five_paragraphs_with_rich_inline_content(self):
+        md = (
+            "Hey <@U012ABCDEF> :wave:\n\n"
+            "Here is the plan for today.\n\n"
+            "**Lead-in:** the deploy is ready, see [the runbook](https://example.com/run).\n\n"
+            "Ping <#C0C6N2RF5HS|general> with `make ship` output and _italic_ notes.\n\n"
+            "Thanks! :tada:"
+        )
+        blocks = render_blocks(md)
+        assert _types(blocks) == ["rich_text"]
+        els = _sections(blocks[0])["elements"]
+        assert els.count(_SEP) == 4
+        assert {"type": "user", "user_id": "U012ABCDEF"} in els
+        assert {"type": "channel", "channel_id": "C0C6N2RF5HS"} in els
+        assert {"type": "text", "text": "Lead-in:", "style": {"bold": True}} in els
+        assert {"type": "text", "text": "make ship", "style": {"code": True}} in els
+        assert {"type": "text", "text": "italic", "style": {"italic": True}} in els
+        assert any(e["type"] == "link" and e["url"] == "https://example.com/run" for e in els)
+        assert [e["name"] for e in els if e["type"] == "emoji"] == ["wave", "tada"]
+        assert all(e.get("text") != "" for e in els)
+
+    def test_soft_line_breaks_stay_inside_their_paragraph(self):
+        blocks = render_blocks("line a\nline b\n\nline c")
+        assert _section_text(_sections(blocks[0])) == "line a\nline b\n\nline c"
+
+    def test_extra_blank_lines_collapse_to_one_separator(self):
+        blocks = render_blocks("one\n\n\n\ntwo")
+        assert _section_text(_sections(blocks[0])) == "one\n\ntwo"
+
+    @pytest.mark.parametrize("between, kinds", [
+        ("## Heading", ["rich_text", "header", "rich_text"]),
+        ("---", ["rich_text", "divider", "rich_text"]),
+        ("- item", ["rich_text", "rich_text", "rich_text"]),
+        ("> quoted", ["rich_text", "rich_text", "rich_text"]),
+        ("```\ncode\n```", ["rich_text", "rich_text", "rich_text"]),
+        ("| a | b |\n|---|---|\n| 1 | 2 |", ["rich_text", "table", "rich_text"]),
+    ])
+    def test_structural_block_ends_the_merge(self, between, kinds):
+        blocks = render_blocks(f"p1\n\np2\n\n{between}\n\np3\n\np4")
+        assert _types(blocks) == kinds
+        assert _section_text(_sections(blocks[0])) == "p1\n\np2"
+        assert _section_text(_sections(blocks[2])) == "p3\n\np4"
+        if blocks[1]["type"] == "rich_text":  # list / quote / fence, not a merged paragraph
+            assert blocks[1]["elements"][0]["type"] != "rich_text_section"
+
+    def test_separator_survives_sanitize_and_fallback(self):
+        blocks = render_blocks("alpha\n\nbeta")
+        assert sanitize_blocks(blocks) == blocks
+        assert blocks_fallback_text(blocks) == "alpha\n\nbeta"
+
+    def test_oversized_merged_section_splits_on_paragraph_boundaries(self):
+        paras = [f"P{i:02d} " + "x" * 2995 for i in range(10)]
+        batches = render_block_batches("\n\n".join(paras))
+        assert len(batches) > 1
+        _assert_batches_fit(batches)
+        texts = []
+        for batch in batches:
+            (block,) = batch
+            section = _sections(block)
+            els = section["elements"]
+            assert els[0] != _SEP and els[-1] != _SEP
+            text = _section_text(section)
+            assert not text.startswith("\n") and not text.endswith("\n")
+            texts.append(text)
+        # Whole paragraphs per batch, and nothing lost or reordered.
+        assert [p for t in texts for p in t.split("\n\n")] == paras
+        assert "\n\n".join(texts) == "\n\n".join(paras)
+
+    def test_oversized_single_paragraph_inside_merge_falls_back_to_line_split(self):
+        huge = "\n".join("y" * 999 for _ in range(15))  # ~15k chars, one paragraph
+        md = f"intro\n\n{huge}\n\noutro"
+        batches = render_block_batches(md)
+        assert len(batches) > 1
+        _assert_batches_fit(batches)
+        texts = [_section_text(_sections(b)) for batch in batches for b in batch]
+        assert all(not t.startswith("\n") and not t.endswith("\n") for t in texts)
+        assert texts[0].startswith("intro") and texts[-1].endswith("outro")
+        joined = "".join(texts).replace("\n", "")
+        assert joined == md.replace("\n", "")
