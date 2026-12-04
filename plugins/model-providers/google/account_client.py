@@ -16,13 +16,12 @@ from typing import Any, Iterator, Optional
 
 import httpx
 
-from agent.bounded_response import read_streaming_error_body
 from agent.reasoning_effort import bare_gemini_model_id
 from hermes_cli.version_info import hermes_user_agent
 
 from . import interactions as wire
 from .account import INFERENCE_BASE_URL, current_model_id
-from .native_adapter import GeminiAPIError, GeminiNativeClient, _iter_sse_events
+from .native_adapter import GeminiAPIError, GeminiNativeClient, _GeminiStream, _iter_sse_events, _LiveResponse
 
 INTERACTIONS_METHOD = "interactions:createPerUserQuota"
 # The method exists only on v1beta. Credential rows minted before the move store the old
@@ -80,17 +79,15 @@ class SolsticeClient(GeminiNativeClient):
         timeout = self._request_timeout if timeout is None else timeout
         url = interactions_url(self.base_url)
         if stream:
-            return self._stream(model, url, request, timeout)
+            return _GeminiStream(lambda live: self._stream(model, url, request, timeout, live))
         # The unary call: the method takes both modes, so the flag is always named.
         return wire.translate_interaction([self._generate(url, {**request, "stream": False}, timeout)], model)
 
-    def _stream(self, model: str, url: str, request: dict[str, Any], timeout: Any) -> Iterator[Any]:
+    def _stream(self, model: str, url: str, request: dict[str, Any], timeout: Any,
+                live: Optional[_LiveResponse] = None) -> Iterator[Any]:
         state = wire.StreamState()
-        headers = {**self._headers(), "Accept": "text/event-stream"}
         try:
-            with self._http.stream("POST", url, json={**request, "stream": True}, headers=headers, timeout=timeout) as response:
-                if response.status_code != 200:
-                    raise self._http_error(response, read_streaming_error_body(response))
+            with self._sse_response(url, {**request, "stream": True}, timeout, live or _LiveResponse()) as response:
                 for event in wire.iter_events(_iter_sse_events(response)):
                     yield from wire.translate_stream_event(event, model, state)
         except httpx.HTTPError as exc:  # nothing is stored to resume from: the turn is retried from the start
