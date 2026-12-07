@@ -83,7 +83,7 @@ def test_on_pre_compress_result_reaches_compressor_with_existing_options():
     # contract); evidence_messages carries the normalized handoff for
     # checkpoint API v2+ providers. All-user messages normalize to themselves.
     manager.on_pre_compress.assert_called_once_with(
-        messages, evidence_messages=messages
+        messages, evidence_messages=messages, session_id="test-session"
     )
     assert received == {
         "current_tokens": 100_000,

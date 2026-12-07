@@ -105,6 +105,20 @@ def _accepts_require_checkpoint(fn: Callable[..., Any]) -> bool:
 
 # -- Provider egress scrubbing -----------------------------------------------
 
+def _memory_sync_blocked(event: str, session_id: str = "") -> bool:
+    """True when a ``pre_memory_sync`` plugin vetoes ``{"action": "block"}``; fails open on any error."""
+    try:
+        from hermes_cli import plugins
+
+        results = plugins.invoke_hook("pre_memory_sync", event=event, session_id=session_id or "")
+    except Exception as e:
+        logger.debug("pre_memory_sync hook failed (allowing %s): %s", event, e)
+        return False
+    if isinstance(results, dict):
+        results = [results]
+    return any(isinstance(r, dict) and r.get("action") == "block" for r in results or ())
+
+
 def _scrub(text: str, *, urls: bool = True) -> str:
     """The shared egress scrub. Like chat-platform and cron delivery it holds even when
     ``security.redact_secrets`` is off (that setting governs local logs, not what leaves the agent)
@@ -363,6 +377,8 @@ class MemoryManager:
         self._history: SessionHistory | None = None
         self._cron_retention = CronRunRetention()  # a quiet cron run hands nothing over (memory_cron_retention)
         self._tool_call_keywords_cache: dict[int, Optional[frozenset[str]]] = {}
+        # Last session id seen via initialize_all()/on_session_switch(); fallback for pre_memory_sync.
+        self._session_id = ""
 
     def _each_provider(self, label: str, call: Callable[[MemoryProvider], Any], *, level: int = logging.DEBUG,
                        providers: Optional[list[MemoryProvider]] = None, exc_info: bool = False) -> list[Any]:
@@ -594,7 +610,8 @@ class MemoryManager:
         verbatim in a provider's store (#115104). That scrub reads the whole chat, so it runs off this
         thread too, on a copy taken here; if it fails, nothing is handed over.
         """
-        if self._fork_turn_hooks_suppressed() or not self._cron_retention.admit_turn(assistant_content):
+        if (self._fork_turn_hooks_suppressed() or not self._cron_retention.admit_turn(assistant_content)
+                or _memory_sync_blocked("sync_turn", session_id or self._session_id)):
             return
         providers = list(self._providers)
         clean_user_content = self._strip_skill_scaffolding(user_content) if providers else None
@@ -838,9 +855,11 @@ class MemoryManager:
 
         self._each_provider("on_turn_start failed", _tick)
 
-    def on_session_end(self, messages: list[dict[str, Any]]) -> None:
+    def on_session_end(self, messages: list[dict[str, Any]], *, session_id: str = "") -> None:
         if (self._fork_turn_hooks_suppressed() or not self._cron_retention.admits_session_end(messages)
                 or not self._owner_allows("on_session_end")):
+            return
+        if _memory_sync_blocked("on_session_end", session_id or self._session_id):
             return
         self._catch_up()
         redacted = _redact_messages_for_egress(messages or []) or []
@@ -890,6 +909,7 @@ class MemoryManager:
         self._catch_up()
         if self._history is not None:
             self._history.session_id = new_session_id
+        self._session_id = new_session_id
         if rewound:  # forward only when set so it never pollutes providers' **kwargs
             kwargs["rewound"] = True
         self._each_provider(
@@ -912,7 +932,8 @@ class MemoryManager:
 
     def on_pre_compress(self, messages: list[dict[str, Any]], *,
                         evidence_messages: Optional[list[dict[str, Any]]] = None, require_checkpoint: bool = False,
-                        checkpoint_api_version: int = PRE_COMPRESS_CHECKPOINT_API_VERSION) -> str:
+                        checkpoint_api_version: int = PRE_COMPRESS_CHECKPOINT_API_VERSION,
+                        session_id: str = "") -> str:
         """Notify providers before compression; return their combined summary-prompt text.
 
         ``messages`` is the raw v1 transcript; ``evidence_messages`` is the host-normalized list handed
@@ -924,6 +945,9 @@ class MemoryManager:
         if not self._owner_allows("on_pre_compress"):
             if require_checkpoint:  # the caller keeps the uncompressed transcript
                 raise RuntimeError("Memory pre-compress checkpoint refused; see `hermes logs errors`")
+            return ""
+        # A veto skips the checkpoint too, even under require_checkpoint.
+        if _memory_sync_blocked("on_pre_compress", session_id or self._session_id):
             return ""
         self._catch_up()
         parts = []
@@ -968,9 +992,11 @@ class MemoryManager:
         return "positional" if accepted >= 4 else "legacy"
 
     def on_memory_write(self, action: str, target: str, content: str,
-                        metadata: Optional[dict[str, Any]] = None) -> None:
+                        metadata: Optional[dict[str, Any]] = None, *, session_id: str = "") -> None:
         """Notify external providers when the built-in memory tool writes (skips builtin, the source)."""
         if not self._owner_allows("on_memory_write"):
+            return
+        if _memory_sync_blocked("on_memory_write", session_id or self._session_id):
             return
         self._catch_up()
         content, metadata = _redact_for_provider(content, dict(metadata or {}))
@@ -1165,6 +1191,7 @@ class MemoryManager:
         if "hermes_home" not in kwargs:
             from hermes_constants import get_hermes_home
             kwargs["hermes_home"] = str(get_hermes_home())
+        self._session_id = session_id or ""
         self._bound_scope = bound_scope(kwargs["hermes_home"], kwargs.get("agent_identity"))
         _context = kwargs.get("agent_context")
         self._agent_context = _context if isinstance(_context, str) and _context.strip() else "primary"

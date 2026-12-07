@@ -238,6 +238,10 @@ VALID_HOOKS: set[str] = {
     # Return {"action": "skip_skills"} to skip a skill-only review or run a memory/combined one
     # memory-only (skill_manage undispatchable). Fail-open.
     "pre_background_review",
+    # pre_memory_sync: before automatic external memory persistence (agent/memory_manager.py). Kwargs:
+    # event ("sync_turn"|"on_session_end"|"on_pre_compress"|"on_memory_write"), session_id. Return
+    # {"action": "block"} to skip that write (any plugin may veto); None/anything else allows. Fail-open.
+    "pre_memory_sync",
 }
 
 # Hooks whose directive the shell-hook response parser has no channel for. VALID_HOOKS doubles as
