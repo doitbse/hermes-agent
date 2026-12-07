@@ -2853,6 +2853,7 @@ def _pre_compress_memory_context(agent: Any, messages: list, checkpoint_required
             _maybe_ctx = memory_manager.on_pre_compress(
                 messages, evidence_messages=evidence_messages, require_checkpoint=True,
                 checkpoint_api_version=PRE_COMPRESS_CHECKPOINT_API_VERSION,
+                session_id=getattr(agent, "session_id", "") or "",
             )
         except Exception as exc:
             logger.warning("Required pre-compress checkpoint failed (%s)", type(exc).__name__)
@@ -2861,7 +2862,8 @@ def _pre_compress_memory_context(agent: Any, messages: list, checkpoint_required
             memory_context = sanitize_memory_context(_maybe_ctx)
     elif memory_manager:
         with contextlib.suppress(Exception):
-            _maybe_ctx = memory_manager.on_pre_compress(messages, evidence_messages=evidence_messages)
+            _maybe_ctx = memory_manager.on_pre_compress(
+                messages, evidence_messages=evidence_messages, session_id=getattr(agent, "session_id", "") or "")
             if isinstance(_maybe_ctx, str):
                 memory_context = sanitize_memory_context(_maybe_ctx)
     return memory_context

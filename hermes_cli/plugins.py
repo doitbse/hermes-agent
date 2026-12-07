@@ -228,6 +228,10 @@ VALID_HOOKS: set[str] = {
     # post_curator_run: after a curator pass wrote logs/curator/<run>/ (run.json + REPORT.md). Kwargs:
     # run_dir, run_json_path, report_md_path, dry_run. Observer; returns ignored.
     "post_curator_run",
+    # pre_memory_sync: before automatic external memory persistence (agent/memory_manager.py). Kwargs:
+    # event ("sync_turn"|"on_session_end"|"on_pre_compress"|"on_memory_write"), session_id. Return
+    # {"action": "block"} to skip that write (any plugin may veto); None/anything else allows. Fail-open.
+    "pre_memory_sync",
 }
 
 # Hooks whose directive the shell-hook response parser has no channel for. VALID_HOOKS doubles as

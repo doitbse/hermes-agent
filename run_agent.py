@@ -912,7 +912,7 @@ class AIAgent(
         self._memory_provider_shutdown = True
         if self._memory_manager and self._memory_manager.claim_teardown(session_end=True):
             try:
-                self._memory_manager.on_session_end(messages or [])
+                self._memory_manager.on_session_end(messages or [], session_id=self.session_id or "")
             except Exception as e:
                 logger.warning("Memory provider on_session_end failed during shutdown: %s", e, exc_info=True)
             _quietly(lambda: self._memory_manager.shutdown_all())
@@ -922,7 +922,7 @@ class AIAgent(
         """Flush end-of-session extraction on session_id rotation (/new, compression) without tearing providers
         down."""
         if self._memory_manager:
-            _quietly(lambda: self._memory_manager.on_session_end(messages or []))
+            _quietly(lambda: self._memory_manager.on_session_end(messages or [], session_id=self.session_id or ""))
         _notify_context_engine_session_end(self, messages)
 
     def _sync_external_memory_for_turn(self, *, original_user_message: Any, final_response: Any, interrupted: bool,
