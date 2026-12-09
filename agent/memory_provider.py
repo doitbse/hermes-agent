@@ -205,6 +205,11 @@ class MemoryProvider(ABC):
         ``reset`` is True only for a genuinely new conversation (flush buffers); ``rewound``:
         same id but the transcript was truncated."""
 
+    def discard_pending_writes(self, *, session_id: str = "") -> None:
+        """Drop writes buffered for ``session_id`` (e.g. turns held for a retain cadence) without
+        sending them. Called when a ``pre_memory_sync`` plugin vetoes the session right before
+        ``on_session_switch`` or ``shutdown``, which would otherwise flush that buffer."""
+
     def on_pre_compress(self, messages: list[dict[str, Any]]) -> str:
         """Extract insights from ``messages`` about to be compressed, fed into the summary prompt."""
         return ""

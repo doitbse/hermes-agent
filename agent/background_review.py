@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from agent.i18n import t
+from agent.memory_manager import memory_sync_blocked
 from agent.prompt_cache_scope import conversation_id, resolve_prompt_cache_scope_safe
 from agent.thread_scoped_output import thread_scoped_silence
 
@@ -1368,6 +1369,12 @@ def _run_review_in_thread(
     See #84423.
     """
     if review_run is not None and review_run.cancel_requested.is_set():
+        finish_background_review_run(agent, review_run)
+        return
+    # The single choke point every spawn path reaches (post-turn, idle queue, /refine): a vetoed
+    # session never builds the fork, so its transcript reaches no review model and no memory store.
+    if memory_sync_blocked("background_review", getattr(agent, "session_id", "") or ""):
+        logger.debug("Background review skipped: pre_memory_sync vetoed the session")
         finish_background_review_run(agent, review_run)
         return
     _set_thread_approval_callback(_bg_review_auto_deny)

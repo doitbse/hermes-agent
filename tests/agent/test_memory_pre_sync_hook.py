@@ -132,7 +132,11 @@ def test_stored_session_id_is_fallback(manager, hook):
     manager.on_session_end([])
     manager.on_session_switch("next-id")
     manager.on_pre_compress([])
-    assert [kw["session_id"] for _, kw in hook.seen] == ["init-id", "next-id"]
+    assert [(kw["event"], kw["session_id"]) for _, kw in hook.seen] == [
+        ("on_session_end", "init-id"),
+        ("on_session_switch", "init-id"),  # the switch asks about the session it leaves
+        ("on_pre_compress", "next-id"),
+    ]
 
 
 def test_hook_failure_fails_open(manager, monkeypatch):
@@ -142,3 +146,95 @@ def test_hook_failure_fails_open(manager, monkeypatch):
     monkeypatch.setattr(plugins, "invoke_hook", _boom)
     _sync(manager)
     assert manager.provider.calls == ["sync_turn"]
+
+
+class _BufferingProvider(_Provider):
+    """Models a retain-cadence provider (Hindsight's ``retain_every_n_turns``): turns buffer
+    until a switch or shutdown flushes them under the session they were buffered for."""
+
+    def __init__(self):
+        super().__init__()
+        self.session_id, self.buffer, self.sent, self.switched_to = "", [], [], []
+
+    def initialize(self, session_id, **kwargs):
+        self.session_id = session_id
+
+    def sync_turn(self, user_content, assistant_content, *, session_id=""):
+        self.buffer.append(user_content)
+
+    def _flush(self):
+        self.sent += [(self.session_id, turn) for turn in self.buffer]
+        self.buffer = []
+
+    def on_session_switch(self, new_session_id, **kwargs):
+        self._flush()
+        self.session_id = new_session_id
+        self.switched_to.append(new_session_id)
+
+    def shutdown(self):
+        self._flush()
+        self.calls.append("shutdown")
+
+    def discard_pending_writes(self, *, session_id=""):
+        assert session_id == self.session_id
+        self.buffer = []
+
+
+@pytest.fixture
+def buffered(monkeypatch):
+    """A manager on session ``s1`` with one turn buffered; ``blocked`` holds vetoed session ids."""
+    blocked = set()
+    seen = []
+
+    def _invoke(name, **kwargs):
+        seen.append((kwargs["event"], kwargs["session_id"]))
+        return {"action": "block"} if kwargs["session_id"] in blocked else None
+
+    monkeypatch.setattr(plugins, "invoke_hook", _invoke)
+    mgr = MemoryManager()
+    provider = _BufferingProvider()
+    mgr.add_provider(provider)
+    mgr.initialize_all("s1")
+    _sync(mgr, session_id="s1")
+    assert provider.buffer == ["hello"]
+    return mgr, provider, blocked, seen
+
+
+def test_switch_from_vetoed_session_discards_buffer_but_still_rotates(buffered):
+    mgr, provider, blocked, seen = buffered
+    blocked.add("s1")  # thread marked !off after the turn was buffered
+    mgr.on_session_switch("s2")
+    assert provider.sent == []
+    assert provider.switched_to == ["s2"]  # later writes must not land in the vetoed record
+    assert ("on_session_switch", "s1") in seen
+
+
+def test_switch_from_allowed_session_flushes_buffer(buffered):
+    mgr, provider, blocked, _ = buffered
+    blocked.add("s2")  # only the session being left matters
+    mgr.on_session_switch("s2")
+    assert provider.sent == [("s1", "hello")]
+
+
+def test_shutdown_of_vetoed_session_discards_buffer(buffered):
+    mgr, provider, blocked, seen = buffered
+    blocked.add("s1")
+    mgr.shutdown_all()
+    assert provider.sent == []
+    assert provider.calls[-1] == "shutdown"
+    assert ("shutdown", "s1") in seen
+
+
+def test_shutdown_of_allowed_session_flushes_buffer(buffered):
+    mgr, provider, _, _ = buffered
+    mgr.shutdown_all()
+    assert provider.sent == [("s1", "hello")]
+
+
+def test_shutdown_after_switch_checks_the_current_session(buffered):
+    mgr, provider, blocked, _ = buffered
+    mgr.on_session_switch("s2")
+    _sync(mgr, session_id="s2")
+    blocked.add("s2")
+    mgr.shutdown_all()
+    assert provider.sent == [("s1", "hello")]  # s1 flushed on switch; vetoed s2 never leaves
