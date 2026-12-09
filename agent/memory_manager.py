@@ -105,7 +105,7 @@ def _accepts_require_checkpoint(fn: Callable[..., Any]) -> bool:
 
 # -- Provider egress scrubbing -----------------------------------------------
 
-def _memory_sync_blocked(event: str, session_id: str = "") -> bool:
+def memory_sync_blocked(event: str, session_id: str = "") -> bool:
     """True when a ``pre_memory_sync`` plugin vetoes ``{"action": "block"}``; fails open on any error."""
     try:
         from hermes_cli import plugins
@@ -611,7 +611,7 @@ class MemoryManager:
         thread too, on a copy taken here; if it fails, nothing is handed over.
         """
         if (self._fork_turn_hooks_suppressed() or not self._cron_retention.admit_turn(assistant_content)
-                or _memory_sync_blocked("sync_turn", session_id or self._session_id)):
+                or memory_sync_blocked("sync_turn", session_id or self._session_id)):
             return
         providers = list(self._providers)
         clean_user_content = self._strip_skill_scaffolding(user_content) if providers else None
@@ -859,7 +859,7 @@ class MemoryManager:
         if (self._fork_turn_hooks_suppressed() or not self._cron_retention.admits_session_end(messages)
                 or not self._owner_allows("on_session_end")):
             return
-        if _memory_sync_blocked("on_session_end", session_id or self._session_id):
+        if memory_sync_blocked("on_session_end", session_id or self._session_id):
             return
         self._catch_up()
         redacted = _redact_messages_for_egress(messages or []) or []
@@ -907,6 +907,9 @@ class MemoryManager:
         if not new_session_id or not self._owner_allows("on_session_switch"):
             return
         self._catch_up()
+        # Providers flush the outgoing session's buffered turns on switch; a veto drops them first.
+        # The switch itself is still forwarded so later writes never land in the vetoed record.
+        self._discard_pending_if_blocked("on_session_switch")
         if self._history is not None:
             self._history.session_id = new_session_id
         self._session_id = new_session_id
@@ -916,6 +919,14 @@ class MemoryManager:
             "on_session_switch failed",
             lambda p: p.on_session_switch(new_session_id, parent_session_id=parent_session_id, reset=reset, **kwargs),
         )
+
+    def _discard_pending_if_blocked(self, event: str) -> None:
+        """Have providers drop the current session's buffered writes when ``pre_memory_sync`` vetoes it."""
+        session_id = self._session_id
+        if not memory_sync_blocked(event, session_id):
+            return
+        self._each_provider("discard_pending_writes failed",
+                            lambda p: p.discard_pending_writes(session_id=session_id), level=logging.WARNING)
 
     @staticmethod
     def _checkpoint_api_version(provider: MemoryProvider) -> Optional[int]:
@@ -947,7 +958,7 @@ class MemoryManager:
                 raise RuntimeError("Memory pre-compress checkpoint refused; see `hermes logs errors`")
             return ""
         # A veto skips the checkpoint too, even under require_checkpoint.
-        if _memory_sync_blocked("on_pre_compress", session_id or self._session_id):
+        if memory_sync_blocked("on_pre_compress", session_id or self._session_id):
             return ""
         self._catch_up()
         parts = []
@@ -996,7 +1007,7 @@ class MemoryManager:
         """Notify external providers when the built-in memory tool writes (skips builtin, the source)."""
         if not self._owner_allows("on_memory_write"):
             return
-        if _memory_sync_blocked("on_memory_write", session_id or self._session_id):
+        if memory_sync_blocked("on_memory_write", session_id or self._session_id):
             return
         self._catch_up()
         content, metadata = _redact_for_provider(content, dict(metadata or {}))
@@ -1124,6 +1135,8 @@ class MemoryManager:
         if self._history is not None:
             self._history.session_id = ""
             self._history = None
+        # After the drain so no queued write can re-buffer; before shutdown(), which flushes.
+        self._discard_pending_if_blocked("shutdown")
         self._each_provider("shutdown failed", lambda p: p.shutdown(), level=logging.WARNING,
                             providers=self._providers[::-1])
 

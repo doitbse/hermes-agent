@@ -239,8 +239,10 @@ VALID_HOOKS: set[str] = {
     # memory-only (skill_manage undispatchable). Fail-open.
     "pre_background_review",
     # pre_memory_sync: before automatic external memory persistence (agent/memory_manager.py). Kwargs:
-    # event ("sync_turn"|"on_session_end"|"on_pre_compress"|"on_memory_write"), session_id. Return
-    # {"action": "block"} to skip that write (any plugin may veto); None/anything else allows. Fail-open.
+    # event ("sync_turn"|"on_session_end"|"on_pre_compress"|"on_memory_write"|"on_session_switch"|
+    # "shutdown"|"background_review"), session_id. Return {"action": "block"} to skip that write (any
+    # plugin may veto); None/anything else allows. Fail-open. On "on_session_switch"/"shutdown" a veto
+    # makes providers discard_pending_writes() for the outgoing session; "background_review" skips the fork.
     "pre_memory_sync",
 }
 
