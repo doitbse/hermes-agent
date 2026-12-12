@@ -403,3 +403,30 @@ class TestFormatMessageHtmlLineBreaks:
             "| x / y | `<br>` |\n"
             "```"
         )
+
+
+class TestWorkspaceHostPills:
+    PERMALINK = "https://acme.slack.com/archives/C0123ABCD/p1797056547517069"
+
+    @pytest.mark.asyncio
+    async def test_auth_test_url_turns_same_workspace_permalink_into_pill(self):
+        adapter, client = _make_adapter({"rich_blocks": True})
+        web = AsyncMock()
+        web.auth_test = AsyncMock(return_value={
+            "team_id": "T1", "user_id": "UBOT", "user": "bot", "team": "Acme",
+            "url": "https://acme.slack.com/", "bot_id": "B1"})
+        adapter._new_web_client = MagicMock(return_value=web)
+        await adapter._authenticate_workspace("xoxb-fake", None)
+
+        await adapter.send("C1", f"see {self.PERMALINK}")
+
+        section = client.chat_postMessage.await_args.kwargs["blocks"][0]["elements"][0]
+        assert {"type": "message_mention", "channel_id": "C0123ABCD",
+                "message_ts": "1797056547.517069", "url": self.PERMALINK} in section["elements"]
+
+    @pytest.mark.asyncio
+    async def test_unknown_workspace_keeps_link(self):
+        adapter, client = _make_adapter({"rich_blocks": True})
+        await adapter.send("C1", f"see {self.PERMALINK}")
+        section = client.chat_postMessage.await_args.kwargs["blocks"][0]["elements"][0]
+        assert {"type": "link", "url": self.PERMALINK} in section["elements"]
