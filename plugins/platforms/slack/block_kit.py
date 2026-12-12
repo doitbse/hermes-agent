@@ -33,6 +33,7 @@ from __future__ import annotations
 import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlsplit
 
 # Slack Block Kit hard limits (https://docs.slack.dev/reference/block-kit/blocks)
 MAX_BLOCKS = 50
@@ -192,11 +193,56 @@ def _mention_element(body: str) -> Optional[dict[str, Any]]:
     return None
 
 
-# Shielded token: (kind, raw source, *payload). kind is code/text/link/mention/emoji.
-_Token = Tuple[str, ...]
+# Same-workspace Slack URLs that render as native pills (message_mention / channel).
+_SLACK_PERMALINK_PATH_RE = re.compile(r"/archives/([CDG][A-Z0-9]+)/p(\d{10})(\d{6})/?")
+_SLACK_ARCHIVE_PATH_RE = re.compile(r"/archives/([CDG][A-Z0-9]+)/?")
+_SLACK_TS_RE = re.compile(r"\d{10}\.\d{6}")
+# ``style`` keys a message_mention accepts (Slack rejects ``code`` there).
+_MESSAGE_MENTION_STYLES = ("bold", "italic", "strike")
 
 
-def _shield_tokens(text: str) -> Tuple[str, list[_Token]]:
+def normalize_workspace_host(host: Optional[str]) -> Optional[str]:
+    """``acme.slack.com`` from a host or an ``auth.test`` ``url`` (``https://acme.slack.com/``)."""
+    h = re.sub(r"^https?://", "", (host or "").strip().lower()).split("/", 1)[0]
+    return h or None
+
+
+def _slack_pill(url: str, workspace_host: Optional[str]) -> Optional[dict[str, Any]]:
+    """Unstyled ``message_mention`` / ``channel`` element for a permalink or archive URL on
+    ``workspace_host``; None for any other URL (other workspaces keep their ``link``)."""
+    if not workspace_host:
+        return None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme.lower() != "https" or parts.netloc.lower() != workspace_host or parts.fragment:
+        return None
+    if m := _SLACK_PERMALINK_PATH_RE.fullmatch(parts.path):
+        pill: dict[str, Any] = {
+            "type": "message_mention", "channel_id": m.group(1),
+            "message_ts": f"{m.group(2)}.{m.group(3)}", "url": url}
+        thread_ts = parse_qs(parts.query).get("thread_ts", [""])[0]
+        if _SLACK_TS_RE.fullmatch(thread_ts):
+            pill["thread_ts"] = thread_ts
+        return pill
+    if not parts.query and (m := _SLACK_ARCHIVE_PATH_RE.fullmatch(parts.path)):
+        return {"type": "channel", "channel_id": m.group(1)}
+    return None
+
+
+def _styled_pill(pill: dict[str, Any], style: dict[str, bool]) -> dict[str, Any]:
+    """``pill`` with the emphasis Slack accepts on it: a channel takes no ``style`` at all."""
+    kept = {k: True for k in _MESSAGE_MENTION_STYLES if style.get(k)}
+    return {**pill, "style": kept} if kept and pill["type"] == "message_mention" else dict(pill)
+
+
+# Shielded token: (kind, raw source, *payload). kind is code/text/link/mention/emoji; a link
+# carries (url, label, pill) where pill is its same-workspace Slack element or None.
+_Token = Tuple[Any, ...]
+
+
+def _shield_tokens(text: str, workspace_host: Optional[str] = None) -> Tuple[str, list[_Token]]:
     """Swap opaque inline tokens for placeholders so emphasis can wrap them.
     Code goes first, so link/mention/emphasis syntax inside backticks stays literal.
     rich_text does not interpret mrkdwn, so Slack ``<url|label>`` and mentions are parsed here."""
@@ -208,7 +254,9 @@ def _shield_tokens(text: str) -> Tuple[str, list[_Token]]:
 
     def link(url: str, label: str, raw: str) -> str:
         # A URL that swallowed a placeholder overlapped a code span: not a link.
-        return raw if "\x00" in url else put(("link", raw, url, label))
+        if "\x00" in url:
+            return raw
+        return put(("link", raw, url, label, _slack_pill(url, workspace_host)))
 
     def bare_url(m: re.Match) -> str:
         url, suffix = _trim_url(m.group(0))
@@ -226,7 +274,7 @@ def _shield_tokens(text: str) -> Tuple[str, list[_Token]]:
             if lm and lm.group(label_i):
                 label = lm.group(label_i)
                 tokens[-1] = ("code", f"`{label}`", label)
-                return put(("link", m.group(0), lm.group(url_i), code))
+                return put(("link", m.group(0), lm.group(url_i), code, None))
         return code
 
     s = _CODE_OR_NUL_RE.sub(code_or_nul, text)
@@ -267,15 +315,18 @@ def _full_emphasis(s: str) -> Optional[Tuple[str, str]]:
 
 
 def _link_elements(tokens: list[_Token], url: str, label: str,
-                   style: dict[str, bool]) -> list[dict[str, Any]]:
+                   style: dict[str, bool], pill: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]:
     """Link element(s) for ``label``. A link takes one ``text`` and one ``style``, so a label with
     partial emphasis or code (``[**Open Opps** sheet](url)``) becomes one link per styled run.
     ``text`` is omitted when it repeats ``url``: Slack shows the URL anyway, and the budget
-    (``estimate_text_chars``) would count it twice."""
+    (``estimate_text_chars``) would count it twice. A bare same-workspace Slack URL (``pill``,
+    label == url) becomes its native pill; a custom label keeps the link so the label survives."""
     style = dict(style)
     while (wrapped := _full_emphasis(label)) is not None and wrapped[0] not in style:
         style[wrapped[0]] = True
         label = wrapped[1]
+    if pill is not None and label == url:
+        return [_styled_pill(pill, style)]
     runs: list[dict[str, Any]] = []
     _walk_emphasis(runs, tokens, label, style)
     links = []
@@ -301,7 +352,7 @@ def _emit_token(elements: list[dict[str, Any]], tokens: list[_Token], tok: _Toke
     if kind == "code":
         _emit_text(elements, tok[2], {**style, "code": True})
     elif kind == "link":
-        elements.extend(_link_elements(tokens, tok[2], tok[3], style))
+        elements.extend(_link_elements(tokens, tok[2], tok[3], style, tok[4]))
     elif kind == "mention" and (mention := _mention_element(tok[2])) is not None:
         # Slack rejects ``style`` on user/channel/usergroup/broadcast elements.
         elements.append(mention)
@@ -332,13 +383,14 @@ def _walk_emphasis(elements: list[dict[str, Any]], tokens: list[_Token], s: str,
     _emit_text(elements, s[pos:], style)
 
 
-def _inline_elements(text: str) -> list[dict[str, Any]]:
+def _inline_elements(text: str, workspace_host: Optional[str] = None) -> list[dict[str, Any]]:
     """Parse a run of inline markdown into rich_text section child elements.
     Produces ``text`` elements (optionally styled bold/italic/strike/code), ``link`` elements and
     unstyled mention / emoji elements. Unmatched markup is emitted verbatim as plain text, so this never
-    loses characters."""
+    loses characters. With ``workspace_host``, bare permalink / archive URLs on that workspace become
+    ``message_mention`` / ``channel`` elements."""
     elements: list[dict[str, Any]] = []
-    shielded, tokens = _shield_tokens(text)
+    shielded, tokens = _shield_tokens(text, normalize_workspace_host(workspace_host))
     _walk_emphasis(elements, tokens, shielded, {})
     return elements or [{"type": "text", "text": text}]
 
@@ -365,6 +417,7 @@ _FLATTEN_INLINE = {
     "text": lambda e: e.get("text") or "",
     "emoji": lambda e: f":{e['name']}:",
     "link": lambda e: e.get("text") or e.get("url", ""),
+    "message_mention": lambda e: e.get("url", ""),
     "user": lambda e: f"<@{e['user_id']}>",
     "channel": lambda e: f"<#{e['channel_id']}>",
     "usergroup": lambda e: f"<!subteam^{e['usergroup_id']}>",
@@ -380,6 +433,8 @@ def _flatten_inline(elements: list[dict[str, Any]]) -> str:
 def _header_block(text: str, level: int = 1) -> Optional[Block]:
     # header blocks are plain_text only, 150 char cap; links keep their label. Flattening parsed
     # elements (not stripping ``*_~` ``) keeps ``:face_with_monocle:``, snake_case and ``2 * 3``.
+    # No workspace_host: a plain_text header cannot show a pill, and a flattened link keeps its URL
+    # where a channel pill would flatten to a literal ``<#C…>``.
     clean = _flatten_inline(_inline_elements(text)).replace("\n", " ").strip()
     if not clean or not re.sub(r"[*_~`]", "", clean).strip():
         # Emphasis-/whitespace-only header (e.g. "# ***" or "#   ") reduces to
@@ -406,11 +461,12 @@ _HEADING_REJECT = {
     "usergroup": "a user-group mention",
     "broadcast": "a broadcast (@here/@channel/@everyone)",
     "link": "a link",
+    "message_mention": "a message link",
 }
 
 
-def _heading_violations(heading: str) -> list[str]:
-    elements = _inline_elements(heading)
+def _heading_violations(heading: str, workspace_host: Optional[str] = None) -> list[str]:
+    elements = _inline_elements(heading, workspace_host)
     found = list(dict.fromkeys(_HEADING_REJECT[e["type"]] for e in elements if e.get("type") in _HEADING_REJECT))
     reasons = [
         f"contains {what}, which a Slack header renders as dead plain text; rewrite the heading as plain "
@@ -425,9 +481,10 @@ def _heading_violations(heading: str) -> list[str]:
     return reasons
 
 
-def validate_slack_markdown(text: str) -> list[str]:
+def validate_slack_markdown(text: str, workspace_host: Optional[str] = None) -> list[str]:
     """Headings that cannot render faithfully as a Slack ``header`` block (plain_text, 150 chars):
-    one message per offending heading. Fence tracking is ``_render_markdown``'s (``_skip_fence``)."""
+    one message per offending heading. Fence tracking is ``_render_markdown``'s (``_skip_fence``).
+    ``workspace_host`` names same-workspace Slack URLs as message links / channel mentions."""
     violations: list[str] = []
     lines = (text or "").replace("\r\n", "\n").split("\n")
     i, n = 0, len(lines)
@@ -440,7 +497,7 @@ def validate_slack_markdown(text: str) -> list[str]:
         if hm:
             heading = hm.group(2)
             violations.extend(
-                f"Line {i + 1} heading {heading!r} {reason}." for reason in _heading_violations(heading)
+                f"Line {i + 1} heading {heading!r} {reason}." for reason in _heading_violations(heading, workspace_host)
             )
         i += 1
     return violations
@@ -465,17 +522,18 @@ def _preformatted_block(text: str) -> Block:
     return _rich_text_block("rich_text_preformatted", [{"type": "text", "text": text.rstrip("\n")}])
 
 
-def _quote_block(lines: list[str]) -> Block:
+def _quote_block(lines: list[str], workspace_host: Optional[str] = None) -> Block:
     section_children: list[dict[str, Any]] = []
     for i, ln in enumerate(lines):
         if i:
             section_children.append({"type": "text", "text": "\n"})
-        section_children.extend(_inline_elements(ln))
+        section_children.extend(_inline_elements(ln, workspace_host))
     return _rich_text_block("rich_text_quote", section_children)
 
 
 def _list_block(
     items: list[tuple[Any, ...]], numbered: Optional[dict[int, int]] = None,
+    workspace_host: Optional[str] = None,
 ) -> Block:
     """Build ONE rich_text block from consecutive list items.
     ``items`` is a list of ``(indent, ordered, text[, start_num])``. Each contiguous run sharing the
@@ -510,7 +568,7 @@ def _list_block(
         if ordered:
             numbered[indent] = numbered.get(indent, 0) + 1
         cur["elements"].append(
-            {"type": "rich_text_section", "elements": _nonempty_elements(_inline_elements(text))})
+            {"type": "rich_text_section", "elements": _nonempty_elements(_inline_elements(text, workspace_host))})
     return {"type": "rich_text", "elements": elements}
 
 
@@ -539,7 +597,7 @@ def estimate_text_chars(node: Any) -> int:
     btype = node.get("type")
     text = node.get("text")
     total = _text_cost(text) if isinstance(text, str) else estimate_text_chars(text)
-    if btype == "link":
+    if btype in ("link", "message_mention"):
         total += len(node.get("url") or "") + 3
     elif btype == "emoji":
         total += _EMOJI_CHARS
@@ -574,15 +632,15 @@ def _split_row(row: str) -> list[str]:
     return [c.strip().replace("\x00PIPE\x00", "|") for c in protected.split("|")]
 
 
-def _rich_text_cell(text: str) -> dict[str, Any]:
+def _rich_text_cell(text: str, workspace_host: Optional[str] = None) -> dict[str, Any]:
     """A ``rich_text`` table cell carrying inline-formatted content.
     Empty cells are common (ragged rows are padded with ``""``); Slack rejects a cell whose section
     is empty or carries a zero-length text element, so the elements are routed through
     ``_nonempty_elements``."""
-    return _rich_text_block("rich_text_section", _inline_elements(text))
+    return _rich_text_block("rich_text_section", _inline_elements(text, workspace_host))
 
 
-def _table_block(rows: list[str], sep_line: str) -> Optional[Block]:
+def _table_block(rows: list[str], sep_line: str, workspace_host: Optional[str] = None) -> Optional[Block]:
     """Build a native Slack ``table`` block from markdown pipe-table rows.
     ``rows`` includes the header row (index 0) and body rows; ``sep_line`` is the ``|---|``
     alignment row (already consumed by the caller). Returns ``None`` when the table exceeds Slack's
@@ -609,7 +667,7 @@ def _table_block(rows: list[str], sep_line: str) -> Optional[Block]:
     last_non_default = max((c for c, a in enumerate(padded) if a != "left"), default=-1)
     column_settings = [{"align": a} for a in padded[: last_non_default + 1]]
     block: Block = {
-        "type": "table", "rows": [[_rich_text_cell(cell) for cell in row] for row in parsed]}
+        "type": "table", "rows": [[_rich_text_cell(cell, workspace_host) for cell in row] for row in parsed]}
     if column_settings:
         block["column_settings"] = column_settings
     return block
@@ -649,24 +707,27 @@ def _render_table(rows: list[str]) -> str:
 # ----------------------------------------------------------------------------
 
 
-def render_blocks(markdown: str, mrkdwn_fn=None) -> Optional[list[Block]]:
+def render_blocks(markdown: str, mrkdwn_fn=None, workspace_host: Optional[str] = None) -> Optional[list[Block]]:
     """Convert agent markdown to ONE Slack message's ``blocks`` list.
     For callers that cannot split a message (``chat.update``): returns ``None`` when the content
     is empty, needs more than one message (see :func:`render_block_batches`), or hits an
     unexpected shape — the caller then falls back to the flat ``text`` payload.  Never raises."""
-    batches = render_block_batches(markdown, mrkdwn_fn)
+    batches = render_block_batches(markdown, mrkdwn_fn, workspace_host=workspace_host)
     return batches[0] if batches and len(batches) == 1 else None
 
 
 def render_block_batches(
     markdown: str, mrkdwn_fn=None, max_chars: int = MAX_RICH_TEXT_MESSAGE_CHARS,
-    max_blocks: int = MAX_BLOCKS,
+    max_blocks: int = MAX_BLOCKS, workspace_host: Optional[str] = None,
 ) -> Optional[list[list[Block]]]:
     """Convert agent markdown to Block Kit ``blocks``, one list per Slack message.
     Args:
         markdown: The agent's response text (standard markdown).
         mrkdwn_fn: Accepted for signature compatibility and ignored: paragraphs render as
             ``rich_text_section`` from the markdown itself, not as mrkdwn ``section`` text.
+        workspace_host: The posting workspace (``auth.test`` ``url`` or its host). Bare permalinks
+            / archive URLs on it render as native ``message_mention`` / ``channel`` pills; ``None``
+            or another workspace's URL keeps the plain ``link``.
 
     Returns:
         Batches that each fit one message (see :func:`split_block_batches`), or ``None`` when the
@@ -674,7 +735,7 @@ def render_block_batches(
     if not markdown or not markdown.strip():
         return None
     try:
-        blocks = _render_markdown(markdown, mrkdwn_fn or (lambda s: s))
+        blocks = _render_markdown(markdown, mrkdwn_fn or (lambda s: s), workspace_host)
         return (split_block_batches(blocks, max_chars, max_blocks) or None) if blocks else None
     except Exception:
         # Never let a rendering bug drop a message.
@@ -893,6 +954,8 @@ def _escape_link_url(url: str) -> str:
 
 def _inline_mrkdwn(el: dict[str, Any]) -> str:
     etype = el.get("type")
+    if etype == "message_mention":
+        return f"<{_escape_link_url(el.get('url') or '')}>"
     if etype == "user":
         return f"<@{el.get('user_id', '')}>"
     if etype == "channel":
@@ -977,7 +1040,7 @@ def _skip_fence(lines: list[str], i: int, fence: re.Match) -> Tuple[list[str], i
     return body, i + 1
 
 
-def _render_markdown(markdown: str, fmt) -> Optional[list[Block]]:
+def _render_markdown(markdown: str, fmt, workspace_host: Optional[str] = None) -> Optional[list[Block]]:
     """Render ``markdown`` to one flat block list (no message limits applied)."""
     try:
         blocks: list[Block] = []
@@ -1005,9 +1068,9 @@ def _render_markdown(markdown: str, fmt) -> Optional[list[Block]]:
             if blocks and blocks[-1] is prose[0]:
                 section = blocks[-1]["elements"][0]
                 section["elements"] = [
-                    *section["elements"], dict(_PARA_SEP), *_inline_elements(text)]
+                    *section["elements"], dict(_PARA_SEP), *_inline_elements(text, workspace_host)]
                 return
-            prose[0] = _rich_text_block("rich_text_section", _inline_elements(text))
+            prose[0] = _rich_text_block("rich_text_section", _inline_elements(text, workspace_host))
             blocks.append(prose[0])
         while i < n:
             line = lines[i]
@@ -1057,7 +1120,7 @@ def _render_markdown(markdown: str, fmt) -> Optional[list[Block]]:
                     i += 1
                 # Prefer a native Block Kit table; fall back to aligned
                 # monospace when it exceeds Slack's table limits or won't parse.
-                table = _table_block(trows, sep_line)
+                table = _table_block(trows, sep_line, workspace_host)
                 if table is not None:
                     blocks.append(table)
                 else:
@@ -1074,7 +1137,7 @@ def _render_markdown(markdown: str, fmt) -> Optional[list[Block]]:
                         break
                     qlines.append(qm.group(1))
                     i += 1
-                blocks.append(_quote_block(qlines))
+                blocks.append(_quote_block(qlines, workspace_host))
                 continue
 
             # List group (bullets + ordered, with nesting)
@@ -1117,7 +1180,7 @@ def _render_markdown(markdown: str, fmt) -> Optional[list[Block]]:
                             break
                     else:
                         break
-                blocks.append(_list_block(items, numbered))
+                blocks.append(_list_block(items, numbered, workspace_host))
                 continue
 
             # Default: accumulate into a paragraph

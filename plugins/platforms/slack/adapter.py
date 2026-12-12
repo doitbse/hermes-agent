@@ -61,7 +61,7 @@ from gateway.platforms.base import (
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 
 try:  # sibling modules; support both package and flat plugin-dir import
-    from .block_kit import _INLINE_CODE_RE, heading_marks, link_mrkdwn, mrkdwn_code_span, plan_messages, render_block_batches, sanitize_blocks
+    from .block_kit import _INLINE_CODE_RE, heading_marks, link_mrkdwn, mrkdwn_code_span, normalize_workspace_host, plan_messages, render_block_batches, sanitize_blocks
     from .adapter_slash_lane import SlashHandoffLanes
     from .adapter_slash_payload import slash_command_text, slash_thread_id
     from .adapter_reactions_context import slack_reactions_marker
@@ -77,7 +77,7 @@ except ImportError:  # pragma: no cover - plugin loaded outside package context
     from adapter_forwarded import (  # type: ignore
         append_forwards, files_with_forwarded, is_forward, own_bot_ids, shared_message_sections,
         slack_file_marker as _slack_file_marker)
-    from block_kit import _INLINE_CODE_RE, heading_marks, link_mrkdwn, mrkdwn_code_span, plan_messages, render_block_batches, sanitize_blocks  # type: ignore
+    from block_kit import _INLINE_CODE_RE, heading_marks, link_mrkdwn, mrkdwn_code_span, normalize_workspace_host, plan_messages, render_block_batches, sanitize_blocks  # type: ignore
     from adapter_slash_lane import SlashHandoffLanes  # type: ignore
     from adapter_slash_payload import slash_command_text, slash_thread_id  # type: ignore
     from adapter_reactions_context import slack_reactions_marker  # type: ignore
@@ -1060,6 +1060,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         self._team_clients: dict[str, Any] = {}
         self._team_bot_user_ids: dict[str, str] = {}
         self._team_bot_names: dict[str, str] = {}
+        # team_id → workspace host from auth.test ``url`` (acme.slack.com): bare permalinks to
+        # that workspace render as native message/channel pills under rich_blocks.
+        self._team_hosts: dict[str, str] = {}
         # User/channel IDs are workspace-local: name/is_bot caches key by (team_id, id) so
         # multi-workspace processes never reuse another tenant's names (is_bot catches peer-agent
         # posts lacking bot_id/bot_message markers; DM channel IDs are per-user, hence bounded).
@@ -1765,6 +1768,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         self._team_clients[team_id] = client
         self._team_bot_user_ids[team_id] = bot_user_id
         self._team_bot_names[team_id] = bot_name
+        if host := normalize_workspace_host(auth_response.get("url")):
+            self._team_hosts[team_id] = host
         if self._bot_user_id is None:
             self._bot_user_id = bot_user_id
         if self._bot_display_name is None:
@@ -1813,6 +1818,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             # Reset so a reconnect with dropped/rotated tokens carries no stale identities.
             self._bot_user_id = self._bot_display_name = None
             self._team_clients, self._team_bot_user_ids, self._team_bot_names = {}, {}, {}
+            self._team_hosts = {}
             self._app = AsyncApp(
                 token=bot_tokens[0], client=self._new_web_client(bot_tokens[0], proxy_url),
                 before_authorize=_slack_per_request_proxy_middleware(proxy_url))
@@ -1919,7 +1925,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         await self._stop_socket_mode_handler()
         await self._close_workspace_clients()
         self._app = self._app_token = self._proxy_url = self._bot_user_id = None
-        self._team_clients, self._team_bot_user_ids = {}, {}
+        self._team_clients, self._team_bot_user_ids, self._team_hosts = {}, {}, {}
         self._channel_team, self._dm_conversation_cache = {}, {}
         self._release_platform_lock()
         logger.info("[Slack] Disconnected")
@@ -2288,7 +2294,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         post as consecutive messages; ``reply_broadcast`` applies to the first only."""
         chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
         broadcast = self.config.extra.get("reply_broadcast", False)
-        messages = plan_messages(chunks, self._block_batches(content))
+        messages = plan_messages(chunks, self._block_batches(content, self._workspace_host(chat_id, team_id)))
         last_result = None
         for i, (chunk, blocks) in enumerate(messages):
             kwargs = {
@@ -2408,7 +2414,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             # Block Kit only on the FINAL edit: re-deriving a layout on every streaming flush
             # would be wasteful and jittery. ``text`` is the fallback either way.
             if finalize:
-                blocks = self._maybe_blocks(content)
+                blocks = self._maybe_blocks(
+                    content, self._workspace_host(chat_id, self._metadata_team_id(metadata)))
                 if blocks:
                     update_kwargs["blocks"] = blocks
             await self._call_with_block_fallback(
@@ -2701,7 +2708,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         sealed = await self._seal_stream(key, stream, delta=delta)
         if not sealed and not (delta and delta.strip()):
             sealed = await self._seal_stream(key, stream)
-        if sealed and not replace and not self._maybe_blocks(text):
+        if sealed and not replace and not self._maybe_blocks(
+                text, self._workspace_host(chat_id, self._metadata_team_id(metadata))):
             committed = True
         else:
             # A reopened stream's message starts at ``base``; the sealed one before it already
@@ -3101,12 +3109,18 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             return [*blocks, self._feedback_block()]
         return blocks
 
-    def _maybe_blocks(self, content: str) -> Optional[list]:
+    def _workspace_host(self, chat_id: str, team_id: Optional[str] = None) -> Optional[str]:
+        """Host of the workspace posting to ``chat_id`` (``team_id`` first, else the channel's
+        owner); ``None`` when unknown, so Slack URLs stay plain links rather than guess a tenant."""
+        team = team_id or self.scope_id_for_chat(chat_id)
+        return (getattr(self, "_team_hosts", None) or {}).get(team) if team else None
+
+    def _maybe_blocks(self, content: str, workspace_host: Optional[str] = None) -> Optional[list]:
         """Blocks as ONE message (``chat.update`` cannot split); ``None`` if declined/multi-message."""
-        batches = self._block_batches(content) or []
+        batches = self._block_batches(content, workspace_host) or []
         return batches[0] if len(batches) == 1 else None
 
-    def _block_batches(self, content: str) -> Optional[list[list]]:
+    def _block_batches(self, content: str, workspace_host: Optional[str] = None) -> Optional[list[list]]:
         """Block Kit per message (feedback buttons on the last): native ``markdown_blocks`` (#8552,
         "platform AI" apps, 12k cap) over ``rich_blocks`` (local renderer, split by message limits)."""
         if self._extra_flag("markdown_blocks"):
@@ -3114,7 +3128,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 return [md_blocks]
         if not self._extra_flag("rich_blocks"):
             return None
-        batches = render_block_batches(content, mrkdwn_fn=self.format_message) or []
+        batches = render_block_batches(
+            content, mrkdwn_fn=self.format_message, workspace_host=workspace_host) or []
         batches[-1:] = [self._append_feedback_block(last) for last in batches[-1:]]
         return [b for b in map(sanitize_blocks, batches) if b] or None
 
