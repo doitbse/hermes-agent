@@ -1374,8 +1374,6 @@ platform:
     slash:
       reply_truncated: "\n\n_[回复已截断：还有 {count} 部分超出了 Slack 临时回复的长度限制。]_"
       running: "正在运行 `/{command}`…"
-    handoff:
-      seed: ":thread: Hermes 交接——*{name}*"
   matrix:
     handoff:
       default_name: "Hermes 会话"

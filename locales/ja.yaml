@@ -1374,8 +1374,6 @@ platform:
     slash:
       reply_truncated: "\n\n_[返信を省略: 残り {count} 件のパートが Slack のエフェメラル返信の上限を超えました。]_"
       running: "`/{command}` を実行中…"
-    handoff:
-      seed: ":thread: Hermes ハンドオフ — *{name}*"
   matrix:
     handoff:
       default_name: "Hermes セッション"

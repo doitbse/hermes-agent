@@ -1374,8 +1374,6 @@ platform:
     slash:
       reply_truncated: "\n\n_[اقتُطع الرد: {count} جزء إضافي تجاوز حد الردود المؤقتة في Slack.]_"
       running: "جارٍ تشغيل `/{command}`…"
-    handoff:
-      seed: ":thread: تسليم Hermes — *{name}*"
   matrix:
     handoff:
       default_name: "جلسة Hermes"

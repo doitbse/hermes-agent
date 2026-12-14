@@ -1374,8 +1374,6 @@ platform:
     slash:
       reply_truncated: "\n\n_[Risposta troncata: {count} altre parti hanno superato il limite delle risposte effimere di Slack.]_"
       running: "Esecuzione di `/{command}`…"
-    handoff:
-      seed: ":thread: Passaggio di consegne Hermes — *{name}*"
   matrix:
     handoff:
       default_name: "Sessione Hermes"

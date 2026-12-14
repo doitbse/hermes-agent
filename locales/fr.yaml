@@ -1592,8 +1592,6 @@ platform:
 
         _[Réponse tronquée : {count} partie(s) supplémentaire(s) dépassaient la limite des réponses éphémères de Slack.]_
       running: "Exécution de `/{command}`…"
-    handoff:
-      seed: ":thread: Passation Hermes — *{name}*"
   matrix:
     handoff:
       default_name: "Session Hermes"

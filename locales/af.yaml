@@ -1374,8 +1374,6 @@ platform:
     slash:
       reply_truncated: "\n\n_[Antwoord afgekap: nog {count} deel/dele het Slack se limiet vir kortstondige antwoorde oorskry.]_"
       running: "Voer `/{command}` uit…"
-    handoff:
-      seed: ":thread: Hermes-oorhandiging — *{name}*"
   matrix:
     handoff:
       default_name: "Hermes-sessie"

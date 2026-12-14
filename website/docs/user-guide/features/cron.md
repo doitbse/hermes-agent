@@ -884,6 +884,10 @@ After upgrading, existing `deliver: <platform>` jobs with `cron.mirror_delivery:
 can open a new thread per run on thread-capable platforms. Set `attach_to_session: false`
 on a job to opt out of this thread-per-run behaviour.
 
+The thread is named after the job (`Weekly review`, not `Hermes — Weekly review`). On Slack
+the thread root is `*<job name>*` by default; set `slack.handoff_seed_template` (or
+`SLACK_HANDOFF_SEED_TEMPLATE`) to add a preamble, e.g. `":thread: Hermes handoff — *{name}*"`.
+
 The mirror is written as a labelled user turn (`[Cron delivery: <task name>]`), which keeps
 the conversation history alternation-safe across all model providers.
 

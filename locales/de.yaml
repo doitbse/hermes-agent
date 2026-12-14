@@ -1374,8 +1374,6 @@ platform:
     slash:
       reply_truncated: "\n\n_[Antwort gekürzt: {count} weitere Teil(e) haben Slacks Limit für flüchtige Antworten überschritten.]_"
       running: "Führe `/{command}` aus…"
-    handoff:
-      seed: ":thread: Hermes-Übergabe — *{name}*"
   matrix:
     handoff:
       default_name: "Hermes-Sitzung"

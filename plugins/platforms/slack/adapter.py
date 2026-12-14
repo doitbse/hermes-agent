@@ -1019,6 +1019,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
     # Slack rejects slash commands inside threads; "!" is rewritten to "/" for known commands.
     # Default only: ``extra.typed_command_prefix`` / ``SLACK_TYPED_COMMAND_PREFIX`` override per instance.
     typed_command_prefix = "!"
+    # Default only: ``extra.handoff_seed_template`` / ``SLACK_HANDOFF_SEED_TEMPLATE`` override per
+    # instance. ``{name}`` is replaced literally (no str.format), so stray braces never break a seed.
+    handoff_seed_template = "*{name}*"
     # ``reply_in_thread: false`` gives both a flat outbound reply and a whole-channel
     # session bucket, so a flat continuable cron continues on a plain reply.
     supports_inchannel_continuable = True
@@ -1050,6 +1053,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         self.typed_command_prefix = (
             str(_extra_or_secret(config.extra, "typed_command_prefix", "SLACK_TYPED_COMMAND_PREFIX", "")).strip()
             or type(self).typed_command_prefix)
+        self.handoff_seed_template = (
+            str(_extra_or_secret(config.extra, "handoff_seed_template", "SLACK_HANDOFF_SEED_TEMPLATE", "")
+                or "").strip() or type(self).handoff_seed_template)
         self._app: Optional[Any] = None
         self._handler: Optional[Any] = None
         self._socket_mode_task: Optional[asyncio.Task] = None
@@ -1898,8 +1904,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             client = self._get_client(parent_chat_id)
             if client is None:
                 return None
-            seed_text = t("platform.slack.handoff.seed",
-                          name=(name or t("platform.shared.handoff.default_name")).strip()[:80])
+            seed_name = (name or t("platform.shared.handoff.default_name")).strip()[:80]
+            seed_text = self.handoff_seed_template.replace("{name}", seed_name)
             result = await client.chat_postMessage(channel=parent_chat_id, text=seed_text)
             ts = _slack_response_payload(result).get("ts")
             return str(ts) if ts else None
@@ -7268,6 +7274,7 @@ _YAML_BRIDGE = (  # (yaml key, env var, kind) for apply_yaml_bridge
     ("thread_require_mention", "SLACK_THREAD_REQUIRE_MENTION", "lower"), ("allow_bots", "SLACK_ALLOW_BOTS", "lower"),
     ("thread_followup_silence", "SLACK_THREAD_FOLLOWUP_SILENCE", "lower"),
     ("typed_command_prefix", "SLACK_TYPED_COMMAND_PREFIX", "str"),
+    ("handoff_seed_template", "SLACK_HANDOFF_SEED_TEMPLATE", "str"),
     ("reactions", "SLACK_REACTIONS", "lower"), ("disable_dms", "SLACK_DISABLE_DMS", "lower"),
     ("free_response_channels", "SLACK_FREE_RESPONSE_CHANNELS", "csv"),
     ("require_mention_channels", "SLACK_REQUIRE_MENTION_CHANNELS", "csv"),

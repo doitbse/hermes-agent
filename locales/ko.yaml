@@ -1374,8 +1374,6 @@ platform:
     slash:
       reply_truncated: "\n\n_[답변 잘림: {count}개 부분이 Slack의 임시 답변 한도를 초과했어요.]_"
       running: "`/{command}` 실행 중…"
-    handoff:
-      seed: ":thread: Hermes 인계 — *{name}*"
   matrix:
     handoff:
       default_name: "Hermes 세션"

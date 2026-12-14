@@ -1374,8 +1374,6 @@ platform:
     slash:
       reply_truncated: "\n\n_[Yanıt kısaltıldı: {count} parça daha Slack'in geçici yanıt sınırını aştı.]_"
       running: "`/{command}` çalıştırılıyor…"
-    handoff:
-      seed: ":thread: Hermes devri — *{name}*"
   matrix:
     handoff:
       default_name: "Hermes oturumu"

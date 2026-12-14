@@ -1391,8 +1391,6 @@ platform:
     slash:
       reply_truncated: "\n\n_[A válasz csonkolva: még {count} rész túllépte a Slack ideiglenes válaszainak korlátját.]_"
       running: "`/{command}` futtatása…"
-    handoff:
-      seed: ":thread: Hermes átadás — *{name}*"
   matrix:
     handoff:
       default_name: "Hermes-munkamenet"

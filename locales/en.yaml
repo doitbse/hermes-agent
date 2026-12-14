@@ -1433,8 +1433,6 @@ platform:
     slash:
       reply_truncated: "\n\n_[Reply truncated: {count} more part(s) exceeded Slack's ephemeral reply limit.]_"
       running: "Running `/{command}`…"
-    handoff:
-      seed: ":thread: Hermes handoff — *{name}*"
 
   matrix:
     handoff:

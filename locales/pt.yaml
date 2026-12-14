@@ -1374,8 +1374,6 @@ platform:
     slash:
       reply_truncated: "\n\n_[Resposta truncada: {count} parte(s) a mais excederam o limite de resposta efêmera do Slack.]_"
       running: "Executando `/{command}`…"
-    handoff:
-      seed: ":thread: Transferência do Hermes — *{name}*"
   matrix:
     handoff:
       default_name: "Sessão do Hermes"

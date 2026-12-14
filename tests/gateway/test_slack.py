@@ -5871,6 +5871,71 @@ class TestNonConversationalSubtypeAllowlist:
             assert accepted is not None and accepted[0]["channel"] == "C_FREE", event.get("subtype")
 
 
+class TestHandoffSeedTemplate:
+    """``handoff_seed_template`` (extra / ``SLACK_HANDOFF_SEED_TEMPLATE``) shapes the handoff thread
+    root; the default is the bare bold name with no preamble."""
+
+    @pytest.fixture(autouse=True)
+    def _no_template_env(self, monkeypatch):
+        monkeypatch.delenv("SLACK_HANDOFF_SEED_TEMPLATE", raising=False)
+
+    @staticmethod
+    def _seed(extra=None, name="Weekly review"):
+        a = SlackAdapter(PlatformConfig(enabled=True, token="***", extra=extra or {}))
+        a._app = MagicMock()
+        client = MagicMock()
+        client.chat_postMessage = AsyncMock(return_value={"ok": True, "ts": "1700000000.000100"})
+        a._get_client = lambda *_a, **_kw: client
+        assert asyncio.run(a.create_handoff_thread("C_GEN", name)) == "1700000000.000100"
+        client.chat_postMessage.assert_awaited_once()
+        return client.chat_postMessage.await_args.kwargs["text"]
+
+    def test_default_seed_is_the_bold_name_without_preamble(self):
+        assert self._seed() == "*Weekly review*"
+        assert SlackAdapter.handoff_seed_template == "*{name}*"
+
+    @pytest.mark.parametrize("extra", [{"handoff_seed_template": ""}, {"handoff_seed_template": "   "},
+                                       {"handoff_seed_template": None}])
+    def test_blank_template_falls_back_to_default(self, extra):
+        assert self._seed(extra) == "*Weekly review*"
+
+    def test_extra_template_is_applied(self):
+        assert self._seed({"handoff_seed_template": ":thread: Handoff — *{name}*"}) == (
+            ":thread: Handoff — *Weekly review*")
+
+    def test_env_template_is_applied(self, monkeypatch):
+        monkeypatch.setenv("SLACK_HANDOFF_SEED_TEMPLATE", "  _{name}_  ")
+        assert self._seed() == "_Weekly review_"
+
+    def test_env_wins_over_extra(self, monkeypatch):
+        monkeypatch.setenv("SLACK_HANDOFF_SEED_TEMPLATE", "env {name}")
+        assert self._seed({"handoff_seed_template": "extra {name}"}) == "env Weekly review"
+
+    def test_blank_env_falls_through_to_extra(self, monkeypatch):
+        monkeypatch.setenv("SLACK_HANDOFF_SEED_TEMPLATE", "  ")
+        assert self._seed({"handoff_seed_template": "extra {name}"}) == "extra Weekly review"
+
+    @pytest.mark.parametrize("template, expected", [
+        ("{name} {", "Weekly review {"),
+        ("{0} {missing} *{name}*", "{0} {missing} *Weekly review*"),
+        ("{name.__class__} {name}", "{name.__class__} Weekly review"),
+        ("Cron digest", "Cron digest"),
+    ])
+    def test_malformed_braces_never_break_the_seed(self, template, expected):
+        assert self._seed({"handoff_seed_template": template}) == expected
+
+    def test_name_braces_are_not_reinterpreted(self):
+        assert self._seed(name="{name} report") == "*{name} report*"
+
+    def test_yaml_key_is_bridged(self, monkeypatch):
+        from plugins.platforms.slack.adapter import _apply_yaml_config
+        monkeypatch.setenv("SLACK_HANDOFF_SEED_TEMPLATE", "stale {name}")  # restored after the bridge writes
+        seeded = _apply_yaml_config({}, {"handoff_seed_template": "*{name}* :thread:"})
+        assert seeded == {"handoff_seed_template": "*{name}* :thread:"}
+        assert os.environ["SLACK_HANDOFF_SEED_TEMPLATE"] == "*{name}* :thread:"
+        assert self._seed(seeded) == "*Weekly review* :thread:"
+
+
 class TestTypedCommandPrefix:
     """``typed_command_prefix`` (extra / ``SLACK_TYPED_COMMAND_PREFIX``) replaces the ``!`` alias."""
 

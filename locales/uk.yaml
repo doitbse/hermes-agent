@@ -1374,8 +1374,6 @@ platform:
     slash:
       reply_truncated: "\n\n_[Відповідь обрізано: ще {count} частин(и) перевищили ліміт ефемерних відповідей Slack.]_"
       running: "Виконуємо `/{command}`…"
-    handoff:
-      seed: ":thread: Передача Hermes — *{name}*"
   matrix:
     handoff:
       default_name: "Сеанс Hermes"
