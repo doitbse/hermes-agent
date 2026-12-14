@@ -1480,8 +1480,6 @@ platform:
     slash:
       reply_truncated: "\n\n_[Freagra giorraithe: sháraigh {count} chuid eile teorainn freagra ghearrshaolaigh Slack.]_"
       running: "Ag rith `/{command}`…"
-    handoff:
-      seed: ":thread: Aistriú Hermes — *{name}*"
   matrix:
     handoff:
       default_name: "Seisiún Hermes"
