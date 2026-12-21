@@ -95,6 +95,16 @@ META_AI_EFFORTS: tuple[str, ...] = ("minimal", "low", "medium", "high", "xhigh")
 GEMINI4_THINKING_LEVELS: tuple[str, ...] = ("low", "medium", "high")
 #: Gemini 4 models with a fourth ``xhigh`` level (Argon and Carbon answer 400 to it), on AI Studio and Vertex.
 GEMINI4_XHIGH_MODELS: tuple[str, ...] = ("gemini-4-hydrogen", "gemini-4-neon")
+#: Gemini Helium ``thinkingLevel``: unlike Argon it accepts ``minimal`` (200), and ``thinkingBudget``
+#: 400s ("Use thinking level instead", live on Vertex). No ``xhigh``: higher efforts clamp to ``high``.
+GEMINI_HELIUM_THINKING_LEVELS: tuple[str, ...] = ("minimal", "low", "medium", "high")
+_GEMINI_HELIUM_RE = re.compile(r"gemini-helium(?:$|[-:@])")
+
+
+def is_gemini_helium(model: Optional[str]) -> bool:
+    """``gemini-helium``, ``gemini-helium-latest`` or ``gemini-helium:<tag>``, with or without a
+    ``google/``, ``gemini/`` or ``models/`` prefix."""
+    return bool(_GEMINI_HELIUM_RE.match(bare_gemini_model_id(model).lower().removeprefix("models/")))
 
 
 def gemini_top_thinking_level(model: Optional[str], reasoning_config: object, thinking_config: dict) -> dict:
