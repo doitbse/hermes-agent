@@ -63,14 +63,14 @@ def test_prefixed_id_maps_like_the_id_the_native_client_sends(prefix, model, rea
         ("gemini-4-neon", {"enabled": True, "effort": "medium"}, {"includeThoughts": True, "thinkingLevel": "medium"}),
         ("gemini-4-neon", {"enabled": True, "effort": "xhigh"}, {"includeThoughts": True, "thinkingLevel": "xhigh"}),
         ("gemini-4-neon", {"enabled": True, "effort": "max"}, {"includeThoughts": True, "thinkingLevel": "xhigh"}),
-        # Helium adds minimal below low and keeps xhigh; gemini-4-helium behaves identically.
+        # Helium adds minimal below low; Khala clamps xhigh/max to high (no xhigh). gemini-4-helium behaves identically.
         ("gemini-helium", {"enabled": False}, {"includeThoughts": False, "thinkingLevel": "minimal"}),
         ("gemini-helium", {"enabled": True, "effort": "minimal"}, {"includeThoughts": True, "thinkingLevel": "minimal"}),
-        ("google/gemini-helium", {"enabled": True, "effort": "xhigh"}, {"includeThoughts": True, "thinkingLevel": "xhigh"}),
-        ("gemini/gemini-helium", {"enabled": True, "effort": "max"}, {"includeThoughts": True, "thinkingLevel": "xhigh"}),
+        ("google/gemini-helium", {"enabled": True, "effort": "xhigh"}, {"includeThoughts": True, "thinkingLevel": "high"}),
+        ("gemini/gemini-helium", {"enabled": True, "effort": "max"}, {"includeThoughts": True, "thinkingLevel": "high"}),
         ("gemini-4-helium", {"enabled": False}, {"includeThoughts": False, "thinkingLevel": "minimal"}),
         ("gemini/gemini-4-helium", {"enabled": True, "effort": "minimal"}, {"includeThoughts": True, "thinkingLevel": "minimal"}),
-        ("google/gemini-4-helium", {"enabled": True, "effort": "xhigh"}, {"includeThoughts": True, "thinkingLevel": "xhigh"}),
+        ("google/gemini-4-helium", {"enabled": True, "effort": "xhigh"}, {"includeThoughts": True, "thinkingLevel": "high"}),
         # Argon has no xhigh level: the top effort stops at high.
         ("gemini-4-argon", {"enabled": True, "effort": "xhigh"}, {"includeThoughts": True, "thinkingLevel": "high"}),
         ("gemini-4-neon", None, None),

@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import Any, Dict, Literal, Optional
 
 from agent.model_metadata import fetch_endpoint_model_metadata, fetch_model_metadata, strip_codex_context_variant_suffix
-from agent.reasoning_effort import GPT62_MODEL_IDS
+from agent.reasoning_effort import GPT62_MODEL_IDS, is_gemini_helium
 from utils import base_url_host_matches, base_url_hostname, base_url_origin
 
 logger = logging.getLogger(__name__)
@@ -554,9 +554,17 @@ def _normalize_anthropic_model_name(model: str) -> str:
     return re.sub(r"(\d+)\.(\d+)", r"\1-\2", _strip_prefix(model.lower().strip(), ("anthropic/",)))
 
 
-# Anthropic dot-notation (opus-4.7) and Bedrock region-prefixed ids need
+def _normalize_google_model_name(model: str) -> str:
+    """``gemini-helium-latest`` / ``gemini-helium:<tag>`` bill as ``gemini-helium``; other ids unchanged."""
+    return "gemini-helium" if is_gemini_helium(model) else model
+
+
+# Anthropic dot-notation (opus-4.7), Bedrock region-prefixed ids and Gemini Helium aliases need
 # normalizing before a second lookup.
-_MODEL_NORMALIZERS = {"anthropic": _normalize_anthropic_model_name, "bedrock": _normalize_bedrock_model_name}
+_MODEL_NORMALIZERS = {
+    "anthropic": _normalize_anthropic_model_name, "bedrock": _normalize_bedrock_model_name,
+    "google": _normalize_google_model_name,
+}
 
 
 def _lookup_official_docs_pricing(route: BillingRoute) -> Optional[PricingEntry]:

@@ -205,6 +205,7 @@ def test_gemini_helium_classified_as_gemini_4_plus(model, version, uses_level, n
     assert gemini_sampling_deprecated(model) is no_sampling
 
 
+# Khala: Helium has no ``xhigh`` (higher efforts clamp to ``high``), unlike upstream v1.0.8.
 @pytest.mark.parametrize("model", ("gemini-helium", "google/gemini-4-helium"))
 @pytest.mark.parametrize(
     "reasoning,shown,base_level,lifted_level",
@@ -216,12 +217,12 @@ def test_gemini_helium_classified_as_gemini_4_plus(model, version, uses_level, n
         ({"enabled": True, "effort": "low"}, True, "low", "low"),
         ({"enabled": True, "effort": "medium"}, True, "medium", "medium"),
         ({"enabled": True, "effort": "high"}, True, "high", "high"),
-        ({"enabled": True, "effort": "xhigh"}, True, "high", "xhigh"),
-        ({"enabled": True, "effort": "max"}, True, "high", "xhigh"),
-        ({"enabled": True, "effort": "ultra"}, True, "high", "xhigh"),
+        ({"enabled": True, "effort": "xhigh"}, True, "high", "high"),
+        ({"enabled": True, "effort": "max"}, True, "high", "high"),
+        ({"enabled": True, "effort": "ultra"}, True, "high", "high"),
     ],
 )
-def test_gemini_helium_supports_minimal_floor_and_xhigh(model, reasoning, shown, base_level, lifted_level):
+def test_gemini_helium_supports_minimal_floor_and_clamps_above_high(model, reasoning, shown, base_level, lifted_level):
     from agent.reasoning_effort import gemini_thinking_config, gemini_top_thinking_level
 
     base = _build_gemini_thinking_config(model, reasoning)
@@ -245,7 +246,7 @@ def test_prior_gemini_4_models_keep_low_floor(model, reasoning, shown):
 
 
 @pytest.mark.parametrize("model", ("google/gemini-helium", "google/gemini-4-helium"))
-def test_vertex_provider_maps_gemini_helium_minimal_and_xhigh(model):
+def test_vertex_provider_maps_gemini_helium_minimal_and_clamps_above_high(model):
     from providers import get_provider_profile
 
     profile = get_provider_profile("vertex")
@@ -255,7 +256,7 @@ def test_vertex_provider_maps_gemini_helium_minimal_and_xhigh(model):
         "extra_body": {"google": {"thinking_config": {"include_thoughts": True, "thinking_level": "minimal"}}}
     }
     assert profile.build_extra_body(model=model, reasoning_config={"enabled": True, "effort": "max"}, base_url=base_url) == {
-        "extra_body": {"google": {"thinking_config": {"include_thoughts": True, "thinking_level": "xhigh"}}}
+        "extra_body": {"google": {"thinking_config": {"include_thoughts": True, "thinking_level": "high"}}}
     }
     assert profile.build_extra_body(model=model, reasoning_config={"enabled": False, "effort": "xhigh"}, base_url=base_url) == {
         "extra_body": {"google": {"thinking_config": {"include_thoughts": False, "thinking_level": "minimal"}}}
