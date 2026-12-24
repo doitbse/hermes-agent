@@ -14,8 +14,10 @@ from urllib.parse import urlsplit
 from agent import chat_completion_wait_notice as wn
 from agent.process_transport import is_local_server
 from agent.proxy_bypass import is_loopback_host
+from agent.retry_utils import _from_cause_chain, _status_of
 from agent.sleep_clock import SleepWatch
 from agent.stream_max_lifetime import StreamLifetime, StreamLifetimeExceeded, resolve_stream_max_lifetime
+from agent.stream_stall import StreamStallTimeout
 logger = logging.getLogger(__name__)
 
 # Kills of one dispatched attempt whose worker never unwinds before the monitor gives up on it.
@@ -33,6 +35,7 @@ class StreamingWaitMonitor:
     _liveness_withheld_at = None
     _lifetime = StreamLifetime(0.0)  # opt-in agent.stream_max_lifetime; real clock set when the monitor starts
     _lifetime_kill = None  # (attempt id, elapsed s) of the latest cap kill
+    _stall_kill = None  # (attempt id, phase, threshold s) of the latest stale kill
     _released_attempt = 0  # the attempt the worker's except path last caught (it let go of it)
 
     def _claims_liveness(self) -> bool:
@@ -255,6 +258,30 @@ class StreamingWaitMonitor:
             if kill[0] != int(self.stream_attempt_state["current"]):
                 return e
         err = StreamLifetimeExceeded(kill[1], self._lifetime.cap)
+        err.__cause__ = e
+        return err
+
+    def _note_stall_kill(self, threshold: float) -> None:
+        """Record a stale kill before its abort wakes the worker; a re-kill keeps the first record."""
+        with self.stream_attempt_lock:
+            attempt = int(self.stream_attempt_state["current"])
+        if self._stall_kill is not None and self._stall_kill[0] == attempt:
+            return
+        diag = getattr(self.clients, "diag", None)
+        started = isinstance(diag, dict) and diag.get("first_chunk_at")
+        self._stall_kill = (attempt, "mid_stream" if started else "first_chunk", threshold)
+
+    def _as_stall_error(self, e: Exception) -> Exception:
+        """The transport error of an attempt the stale watchdog killed, as a typed timeout. An HTTP
+        status raced the kill and is the provider's own answer: it stays."""
+        kill = self._stall_kill
+        if (kill is None or isinstance(e, (StreamLifetimeExceeded, InterruptedError))
+                or _from_cause_chain(e, _status_of, None) is not None):
+            return e
+        with self.stream_attempt_lock:
+            if kill[0] != int(self.stream_attempt_state["current"]):
+                return e
+        err = StreamStallTimeout(kill[1], kill[2])
         err.__cause__ = e
         return err
 

@@ -19,7 +19,6 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
-import httpx
 import pytest
 
 import run_agent
@@ -27,6 +26,7 @@ from agent.chat_completion_helpers import (
     interruptible_streaming_api_call,
     should_use_direct_api_call,
 )
+from agent.stream_stall import StreamStallTimeout
 
 
 # ---------------------------------------------------------------------------
@@ -194,7 +194,7 @@ def test_inline_stream_stale_detector_still_fires_from_monitor_thread(
     # stream is undelivered: with the retry budget spent the error surfaces to the
     # conversation loop instead of an empty partial-stream stub (same contract as the
     # worker path, #112419).
-    with pytest.raises(httpx.RemoteProtocolError):
+    with pytest.raises(StreamStallTimeout, match="stream stalled for 1s"):
         interruptible_streaming_api_call(agent, dict(_KW))
     elapsed = time.time() - started
 

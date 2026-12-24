@@ -18,6 +18,7 @@ from typing import Any, Dict, Optional
 from agent.api_error_summary import is_provider_stream_parse_error
 from agent.error_classifier import RETRYABLE_CLIENT_REASONS, FailoverReason, classify_api_error
 from agent.route_verdicts import count_failed_route_attempt, route_visit
+from agent.stream_stall import is_first_chunk_stall
 from agent.turn_retry_state import RouteAttemptTally
 from agent.turn_overflow import recover_from_overflow
 from agent.turn_failure_copy import _NONRETRYABLE_LABELS
@@ -162,6 +163,8 @@ def handle_api_error(
         return _verdict("continue")
 
     retry_count += 1
+    if is_first_chunk_stall(api_error):
+        agent._first_chunk_timeouts = getattr(agent, "_first_chunk_timeouts", 0) + 1
     elapsed_time = time.time() - api_start_time
     # Liveness/watchdog label only (never shown in chat), so the classifier's
     # "not retryable" verdict is named on the logged attempt line below instead.

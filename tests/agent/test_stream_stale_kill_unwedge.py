@@ -29,6 +29,7 @@ import pytest
 
 import run_agent
 from agent import chat_completion_helpers as helpers
+from agent.stream_stall import StreamStallTimeout
 
 
 # ── unit: the kill reaches the killed attempt's socket, never closes it ──
@@ -156,10 +157,9 @@ def silent_wire():
 
 
 def test_wedged_stream_unwinds_within_its_stale_budget_and_reconnects(silent_wire, monkeypatch):
-    """Pre-fix the worker stayed parked in the body read: no second request was
-    ever issued and the call only ended at the byte-read timeout (>= 20s here,
-    120s by default). Now the kill unblocks the reader, the abort-induced read
-    error is transient, and the retry lands."""
+    """The worker must not stay parked in the body read until the byte-read
+    timeout (>= 20s here, 120s by default). The kill unblocks the reader and the call ends as a typed
+    first-chunk stall, which the turn loop retries on a fresh connection."""
     monkeypatch.setenv("HERMES_STREAM_STALE_TIMEOUT", "1")
     monkeypatch.setenv("HERMES_STREAM_RETRIES", "1")
     monkeypatch.setenv("HERMES_STREAM_READ_TIMEOUT", "20")
@@ -172,14 +172,13 @@ def test_wedged_stream_unwinds_within_its_stale_budget_and_reconnects(silent_wir
     agent._interrupt_requested = False
 
     started = time.time()
-    response = agent._interruptible_streaming_api_call(
-        {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+    request = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+    with pytest.raises(StreamStallTimeout, match="no first chunk within 1s"):
+        agent._interruptible_streaming_api_call(dict(request))
+    assert len(silent_wire.completions) == 1, "a first-chunk stall must not retry inside the stream"
+    response = agent._interruptible_streaming_api_call(dict(request))
     elapsed = time.time() - started
 
-    assert len(silent_wire.completions) >= 2, (
-        f"the killed attempt never reconnected (requests={len(silent_wire.completions)}); "
-        "the reader stayed parked instead of unwinding"
-    )
     assert response.choices[0].message.content == "reconnected"
     # The stale budget is 2s; the byte-read timeout is 20s. A parked reader can
     # only be recovered by the read timeout, which is what this pins out.

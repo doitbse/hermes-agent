@@ -58,6 +58,9 @@ from agent.repetition_guard import RunawayStreamWatch, is_repetition_dominated
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
 from agent.codex_persistent_turn import apply_codex_persistent_turn
 from agent.codex_responses_adapter import classify_responses_route, downgrade_persistent_reasoning_for_toolless_request
+from agent.retry_utils import wraps_transport_error
+from agent.stream_stall import (
+    DEFAULT_FIRST_CHUNK_TIMEOUT, FIRST_CHUNK_TIMEOUT_ENV, StreamStallTimeout, current_first_chunk_step, is_first_chunk_stall)
 from agent.stream_diag import api_timed_open, api_timing_mark, note_first_output, note_refusal
 from terminal_backends.lifecycle import is_persistent_env
 from utils import base_url_host_matches, base_url_hostname, env_float, env_int
@@ -73,6 +76,8 @@ _PROVIDER_STREAM_ERROR_TEXT_LIMIT = 4096
 # outer retry loop (up to ~3 attempts x backoff, well under 60s) so an outage doesn't
 # double traffic every attempt, while later turns re-arm automatically.
 _STREAM_5XX_PROBE_WINDOW_S = 60.0
+# Socket read timeout past the stale deadline, so the watchdog (0.3s poll) always ends the stall.
+_READ_TIMEOUT_GRACE_S = 5.0
 
 
 def _join_worker_for_relay_teardown(worker, *, label: str) -> None:
@@ -2027,6 +2032,7 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
             # The stale-call streak measured the OLD provider; carrying it over would
             # short-circuit the fresh fallback before its first stream attempt.
             _reset_stale_streak(agent)
+            agent._first_chunk_timeouts = 0
             from agent.native_compaction import resolve_native_compaction_capabilities
             agent.runtime_capabilities = resolve_native_compaction_capabilities(
                 model=agent.model, base_url=agent.base_url, provider=fb_provider, is_codex_backend=fb_provider == "openai-codex")
@@ -2817,8 +2823,8 @@ class _StreamingCall(StreamingWaitMonitor):
             logger.debug("Local provider detected (%s) — stream read timeout raised to %.0fs", self.agent.base_url, read)
         elif read == 120.0 and stale is not None and stale != float("inf") and stale > read:
             # Reasoning models pause mid-stream for minutes; the stale detector
-            # tolerates that, so the raw read timeout must not fire first.
-            read = stale
+            # tolerates that, so the raw read timeout must not fire first (equal deadlines race).
+            read = stale + _READ_TIMEOUT_GRACE_S
             logger.debug("Cloud reasoning stream — read timeout raised to %.0fs to match stale-stream detector", read)
         return base, read, 30.0
 
@@ -3474,13 +3480,19 @@ class _StreamingCall(StreamingWaitMonitor):
         if self._request_cancelled["value"]:
             logger.debug("Streaming worker caught %s after request cancellation — exiting without retry.", type(e).__name__)
             return False
-        e = self._as_lifetime_error(e)  # a cap kill: transient, and its copy names the setting
-        _is_timeout = isinstance(e, (_httpx.ReadTimeout, _httpx.ConnectTimeout, _httpx.PoolTimeout, StreamLifetimeExceeded))
+        e = self._as_stall_error(self._as_lifetime_error(e))  # our own kills: typed, never a raw socket error
+        if is_first_chunk_stall(e):
+            # Already waited the full first-chunk deadline: the outer loop owns the retry and failover.
+            logger.warning("Streaming failed before delivery: %s", e)
+            self.result["error"] = e
+            return False
+        _is_timeout = isinstance(e, (_httpx.ReadTimeout, _httpx.ConnectTimeout, _httpx.PoolTimeout,
+                                     StreamLifetimeExceeded, StreamStallTimeout))
         # ReadError: abort/reset mid-body (stale-kill shutdown under a parked reader, ECONNRESET) — retry loop owns it.
         # anthropic.APIConnectionError: the Anthropic SDK wraps connect/read drops
         # (incl. stale-kill aborts) in its own type, not httpx's.
         _is_conn_err = isinstance(e, (_httpx.ConnectError, _httpx.ReadError, _httpx.RemoteProtocolError, ConnectionError,
-                                      *_anthropic_connection_error_types()))
+                                      *_anthropic_connection_error_types())) or wraps_transport_error(e)
         _is_stream_parse_err = self.agent._is_provider_stream_parse_error(e)
         _is_empty_stream = isinstance(e, EmptyStreamError)
         _is_sse_conn_err = not _is_timeout and not _is_conn_err and _is_sse_connection_error(e)
@@ -3726,6 +3738,7 @@ class _StreamingCall(StreamingWaitMonitor):
         # connection, so shut down the killed attempt's own socket too — still
         # shutdown-only, never close (see the helper).
         _killed_response = self._attempt_stream_response
+        self._note_stall_kill(threshold if threshold is not None else self._stream_stale_timeout)
         with contextlib.suppress(Exception):
             self._cancel_current_stream_attempt("stale_stream_kill")
             self.clients.close_once("stale_stream_kill")
@@ -3778,19 +3791,23 @@ class _StreamingCall(StreamingWaitMonitor):
         self._resolve_first_chunk_timeout()
 
     def _resolve_first_chunk_timeout(self) -> None:
-        """Set ``_first_chunk_stale_timeout``, the stale threshold before the first chunk.
-        HERMES_STREAM_FIRST_CHUNK_TIMEOUT wins; otherwise a cloud Gemini request streaming
-        thoughts gets 90s (it emits early, so silence means a dead connection) unless the
-        operator pinned a stale timeout. Never exceeds the post-chunk stale timeout."""
+        """Set the pre-first-chunk stale threshold: HERMES_STREAM_FIRST_CHUNK_TIMEOUT, else 90s for a
+        cloud Gemini request streaming thoughts (silence there means a dead connection), else the
+        post-chunk one. An explicit stale timeout caps the step; the implicit default is raised
+        to it, within the run budget."""
         stale = self._stream_stale_timeout
         agent = self.agent
-        if "HERMES_STREAM_FIRST_CHUNK_TIMEOUT" in os.environ:
-            self._first_chunk_stale_timeout = min(env_float("HERMES_STREAM_FIRST_CHUNK_TIMEOUT", 90.0), stale)
+        if FIRST_CHUNK_TIMEOUT_ENV in os.environ:
+            step = current_first_chunk_step(agent)
+            if _stream_stale_timeout_is_explicit(agent):
+                self._first_chunk_stale_timeout = min(step, stale)
+            else:
+                self._first_chunk_stale_timeout = step = cap_to_run_budget(agent, step)
+                self._stream_stale_timeout = max(stale, step)
         elif (not (agent.base_url and is_local_endpoint(agent.base_url))
-              and get_provider_stale_timeout(agent.provider, agent.model) is None
-              and "HERMES_STREAM_STALE_TIMEOUT" not in os.environ
+              and not _stream_stale_timeout_is_explicit(agent)
               and _request_streams_gemini_thoughts(self.api_kwargs)):
-            self._first_chunk_stale_timeout = min(90.0, stale)
+            self._first_chunk_stale_timeout = min(DEFAULT_FIRST_CHUNK_TIMEOUT, stale)
         else:
             self._first_chunk_stale_timeout = stale
 

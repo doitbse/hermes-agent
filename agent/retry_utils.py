@@ -249,6 +249,22 @@ def _from_cause_chain(error: Exception, pick: Callable[[Any], Any], default: Any
     return default
 
 
+def wraps_transport_error(error: BaseException, max_depth: int = 3) -> bool:
+    """True when a status-less error was raised explicitly ``from`` a transport failure. Provider
+    adapters wrap httpx errors in their own type; an HTTP status means the server answered."""
+    import httpx
+    if getattr(error, "status_code", None) is not None:
+        return False
+    cause = error.__cause__
+    for _ in range(max_depth):
+        if cause is None:
+            return False
+        if isinstance(cause, (httpx.TransportError, TimeoutError, ConnectionError)):
+            return True
+        cause = cause.__cause__
+    return False
+
+
 def _status_of(exc: Any) -> Optional[int]:
     code = getattr(exc, "status_code", None)
     if isinstance(code, int):
