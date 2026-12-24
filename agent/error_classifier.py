@@ -20,6 +20,7 @@ from agent.error_classifier_missing_model import _MODEL_NOT_FOUND_MATCHERS
 from agent.provider_error_resets import body_reset
 from agent.retry_utils import (
     _from_cause_chain, _status_of, parse_retry_after_seconds, provider_error_source, reset_delay_from_message, reset_envelope,
+    wraps_transport_error,
 )
 
 logger = logging.getLogger(__name__)
@@ -1188,7 +1189,8 @@ def _by_transport(c: _Ctx) -> Optional[Verdict]:
     if c.error_type == "RuntimeError" and "consecutive stale attempts" in msg and "aborting this call" in msg:
         return _v(_R.timeout, **_ABORT_FALLBACK)
     transport = (c.error_type in _TRANSPORT_ERROR_TYPES or any(m in c.error_type for m in _TRANSPORT_TYPE_MARKERS)
-                 or isinstance(c.error, (TimeoutError, ConnectionError, OSError)))
+                 or isinstance(c.error, (TimeoutError, ConnectionError, OSError))
+                 or (c.status_code is None and wraps_transport_error(c.error)))
     return _V_TIMEOUT if transport else None
 
 

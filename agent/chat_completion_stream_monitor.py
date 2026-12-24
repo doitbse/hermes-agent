@@ -20,9 +20,12 @@ from agent import chat_completion_wait_notice as wn
 from agent.message_sanitization import normalize_finish_reason
 from agent.process_transport import is_local_server
 from agent.proxy_bypass import is_loopback_host
+from agent.retry_utils import _from_cause_chain, _status_of
 from agent.sleep_clock import SleepWatch
 from agent.stream_diag import api_timing_owned_start
 from agent.stream_max_lifetime import StreamLifetime, StreamLifetimeExceeded, resolve_stream_max_lifetime
+from agent.stream_stall import (
+    DEFAULT_FIRST_CHUNK_TIMEOUT, FIRST_CHUNK_TIMEOUT_ENV, StreamStallTimeout, current_first_chunk_step)
 from agent.usage_pricing import has_chat_usage_counts
 from hermes_constants import PARTIAL_STREAM_STUB_ID
 logger = logging.getLogger(__name__)
@@ -80,6 +83,7 @@ class StreamingWaitMonitor:
     _liveness_withheld_at = None
     _lifetime = StreamLifetime(0.0)  # opt-in agent.stream_max_lifetime; real clock set when the monitor starts
     _lifetime_kill = None  # (attempt id, elapsed s) of the latest cap kill
+    _stall_kill = None  # (attempt id, phase, threshold s) of the latest stale kill
     _released_attempt = 0  # attempt currently sleeping in interruptible retry backoff (_wait_stream_retry_backoff)
 
     # ── caller-owned receipts for metered attempts the loop never receives ──
@@ -494,6 +498,30 @@ class StreamingWaitMonitor:
         err.__cause__ = e
         return err
 
+    def _note_stall_kill(self, threshold: float) -> None:
+        """Record a stale kill before its abort wakes the worker; a re-kill keeps the first record."""
+        with self.stream_attempt_lock:
+            attempt = int(self.stream_attempt_state["current"])
+        if self._stall_kill is not None and self._stall_kill[0] == attempt:
+            return
+        diag = getattr(self.clients, "diag", None)
+        started = isinstance(diag, dict) and diag.get("first_chunk_at")
+        self._stall_kill = (attempt, "mid_stream" if started else "first_chunk", threshold)
+
+    def _as_stall_error(self, e: Exception) -> Exception:
+        """The transport error of an attempt the stale watchdog killed, as a typed timeout. An HTTP
+        status raced the kill and is the provider's own answer: it stays."""
+        kill = self._stall_kill
+        if (kill is None or isinstance(e, (StreamLifetimeExceeded, InterruptedError))
+                or _from_cause_chain(e, _status_of, None) is not None):
+            return e
+        with self.stream_attempt_lock:
+            if kill[0] != int(self.stream_attempt_state["current"]):
+                return e
+        err = StreamStallTimeout(kill[1], kill[2])
+        err.__cause__ = e
+        return err
+
     def _monitor_loop(self) -> None:
         try:
             self._poll_until_done()
@@ -566,20 +594,24 @@ class StreamingWaitMonitor:
         self._resolve_first_chunk_timeout()
 
     def _resolve_first_chunk_timeout(self) -> None:
-        """Set ``_first_chunk_stale_timeout``, the stale threshold before the first chunk.
-        HERMES_STREAM_FIRST_CHUNK_TIMEOUT wins; otherwise a cloud Gemini request streaming
-        thoughts gets 90s (it emits early, so silence means a dead connection) unless the
-        operator pinned a stale timeout. Never exceeds the post-chunk stale timeout."""
+        """Set the pre-first-chunk stale threshold: HERMES_STREAM_FIRST_CHUNK_TIMEOUT, else 90s for a
+        cloud Gemini request streaming thoughts (silence there means a dead connection), else the
+        post-chunk one. An explicit stale timeout caps the step; the implicit default is raised
+        to it, within the run budget."""
         h = _cch()
         stale = self._stream_stale_timeout
         agent = self.agent
-        if "HERMES_STREAM_FIRST_CHUNK_TIMEOUT" in os.environ:
-            self._first_chunk_stale_timeout = min(h.env_float("HERMES_STREAM_FIRST_CHUNK_TIMEOUT", 90.0), stale)
+        if FIRST_CHUNK_TIMEOUT_ENV in os.environ:
+            step = current_first_chunk_step(agent)
+            if h._stream_stale_timeout_is_explicit(agent):
+                self._first_chunk_stale_timeout = min(step, stale)
+            else:
+                self._first_chunk_stale_timeout = step = h.cap_to_run_budget(agent, step)
+                self._stream_stale_timeout = max(stale, step)
         elif (not (agent.base_url and h.is_local_endpoint(agent.base_url))
-              and h.get_provider_stale_timeout(agent.provider, agent.model) is None
-              and "HERMES_STREAM_STALE_TIMEOUT" not in os.environ
+              and not h._stream_stale_timeout_is_explicit(agent)
               and h._request_streams_gemini_thoughts(self.api_kwargs)):
-            self._first_chunk_stale_timeout = min(90.0, stale)
+            self._first_chunk_stale_timeout = min(DEFAULT_FIRST_CHUNK_TIMEOUT, stale)
         else:
             self._first_chunk_stale_timeout = stale
 
@@ -652,6 +684,7 @@ class StreamingWaitMonitor:
         # connection, so shut down the killed attempt's own socket too — still
         # shutdown-only, never close (see the helper).
         _killed_response = self._attempt_stream_response
+        self._note_stall_kill(threshold if threshold is not None else self._stream_stale_timeout)
         with contextlib.suppress(Exception):
             self._cancel_current_stream_attempt("stale_stream_kill")
             self.clients.close_once("stale_stream_kill")
