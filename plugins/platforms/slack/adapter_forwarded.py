@@ -94,23 +94,33 @@ def _forward_blocks(att: dict) -> list[dict]:
     return blocks
 
 
+def _unescape(text: str) -> str:
+    """Undo Slack's ``&``/``<``/``>`` escaping in one pass: chained replaces would turn ``&amp;lt;``
+    (a literal ``&lt;``) into ``<``."""
+    return re.sub(r"&(lt|gt|amp);", lambda m: _ENTITIES[m.group(0)], text)
+
+
+def text_object_items(block: dict) -> list[str]:
+    """Unescaped texts of a ``section``/``header``/``context`` block. Slack stores these escaped,
+    unlike ``rich_text`` elements and ``table`` cells, which are raw and must not be unescaped."""
+    items = [block.get("text")] + list(block.get("fields") or []) + list(block.get("elements") or [])
+    texts = (_unescape(i["text"]).strip() for i in items if isinstance(i, dict) and isinstance(i.get("text"), str))
+    return [text for text in texts if text]
+
+
 def _block_text(block: dict, render_blocks: RenderBlocks) -> str:
     """One block's text. ``section``/``header``/``context`` carry an app post's body; rich_text
     and tables go through the adapter's renderer."""
     if block.get("type") not in ("section", "header", "context"):
         return render_blocks([block]).strip()
-    items = [block.get("text")] + list(block.get("fields") or []) + list(block.get("elements") or [])
-    return "\n".join(i["text"].strip() for i in items
-                     if isinstance(i, dict) and isinstance(i.get("text"), str) and i["text"].strip())
+    return "\n".join(text_object_items(block))
 
 
 def forward_body(att: dict, render_blocks: RenderBlocks) -> str:
     """The original's content: its blocks in their original order, else ``text``, else Slack's
     own ``fallback`` rendering."""
     body = "\n".join(t for t in (_block_text(b, render_blocks) for b in _forward_blocks(att)) if t)
-    if not body:
-        body = re.sub(r"&(lt|gt|amp);", lambda m: _ENTITIES[m.group(0)], str(att.get("text") or "")).strip()
-    return body or str(att.get("fallback") or "").strip()
+    return body or _unescape(str(att.get("text") or "")).strip() or _unescape(str(att.get("fallback") or "")).strip()
 
 
 def _file_line(att: dict) -> str:
@@ -156,7 +166,9 @@ def shared_message_sections(attachments: Any, render_blocks: RenderBlocks, own_i
     and files but is not repeated."""
     atts = [a for a in attachments or [] if is_forward(a)]
     atts += [a for a in attachments or [] if is_linked_message(a, own_ids)]
-    budget, flat_seen = SLACK_FORWARDS_MAX_CHARS, " ".join((seen_text or "").split())
+    budget = SLACK_FORWARDS_MAX_CHARS
+    # ``seen_text`` mixes escaped ``event.text`` with raw rich_text appended to it: match either form.
+    flat_seen = [" ".join(seen.split()) for seen in (_unescape(seen_text or ""), seen_text or "")]
     seen_refs: set[str] = set()
     sections: list[str] = []
     for att in atts:
@@ -165,7 +177,7 @@ def shared_message_sections(attachments: Any, render_blocks: RenderBlocks, own_i
         elif _message_refs(att) & seen_refs:
             continue  # the same message is already here as a forward
         body = forward_body(att, render_blocks)
-        if len(body) >= _DEDUPE_MIN_CHARS and " ".join(body.split()) in flat_seen:
+        if len(body) >= _DEDUPE_MIN_CHARS and any(" ".join(body.split()) in seen for seen in flat_seen):
             body = _QUOTED_NOTE
         sections.append(forward_section(att, render_blocks, limit=budget, body=body))
         budget = max(budget - len(body), 0)
