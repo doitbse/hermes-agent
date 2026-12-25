@@ -77,7 +77,7 @@ try:  # sibling modules; support both package and flat plugin-dir import
         USER_MENTION_RE, attachment_label, inert_special_labels, not_senders_file, splice_mentions, unfurl_part)
     from .adapter_forwarded import (
         append_forwards, files_with_forwarded, is_forward, own_bot_ids, shared_message_sections,
-        slack_file_marker as _slack_file_marker)
+        slack_file_marker as _slack_file_marker, text_object_items)
     from . import task_cards
     from .task_cards import _NativeTaskCardStream
 except ImportError:  # pragma: no cover - plugin loaded outside package context
@@ -85,7 +85,7 @@ except ImportError:  # pragma: no cover - plugin loaded outside package context
         USER_MENTION_RE, attachment_label, inert_special_labels, not_senders_file, splice_mentions, unfurl_part)
     from adapter_forwarded import (  # type: ignore
         append_forwards, files_with_forwarded, is_forward, own_bot_ids, shared_message_sections,
-        slack_file_marker as _slack_file_marker)
+        slack_file_marker as _slack_file_marker, text_object_items)
     from block_kit import _INLINE_CODE_RE, heading_marks, link_mrkdwn, mrkdwn_code_span, normalize_workspace_host, plan_messages, render_block_batches, sanitize_blocks  # type: ignore
     from adapter_slash_lane import SlashHandoffLanes  # type: ignore
     from adapter_slash_reply import (  # type: ignore
@@ -571,7 +571,8 @@ def _extract_text_from_slack_blocks(blocks: list) -> str:
         if block_type == "rich_text":
             _walk_elements(block.get("elements", []))
         elif block_type == "header" and (header := _slack_str_field(block.get("text") or {}, "text")).strip():
-            parts.append(f"{heading_marks(block)} {header}")
+            # Unlike rich_text and table cells, header plain_text is stored HTML-escaped.
+            parts.append(f"{heading_marks(block)} {_unescape_slack_entities(header)}")
         elif block_type == "table":
             table_text = _render_slack_table_block(block)
             if table_text:
@@ -658,15 +659,15 @@ def _extract_text_from_slack_attachments(attachments: list, own_ids: Collection[
         # Other permalink unfurls echo our own message (inbound path skips them too).
         if not isinstance(att, dict) or att.get("is_msg_unfurl") or is_forward(att):
             continue
-        got: list[str] = [str(att[key]) for key in ("pretext", "title", "text") if att.get(key)]
+        got = [_unescape_slack_entities(str(att[key])) for key in ("pretext", "title", "text") if att.get(key)]
         for entry in att.get("fields", []) or []:
             if isinstance(entry, dict):
-                got += [str(entry[k]) for k in ("title", "value") if entry.get(k)]
+                got += [_unescape_slack_entities(str(entry[k])) for k in ("title", "value") if entry.get(k)]
         block_text = _extract_text_from_slack_blocks(att.get("blocks")) if att.get("blocks") else ""
         if block_text:
             got.append(block_text)
         if not got and att.get("fallback"):
-            got.append(str(att["fallback"]))
+            got.append(_unescape_slack_entities(str(att["fallback"])))
         lines += got
     return "\n".join(line for line in lines if line).strip()
 
@@ -688,14 +689,15 @@ _SLACK_HTML_ENTITIES = {"amp": "&", "lt": "<", "gt": ">"}
 
 
 def _unescape_slack_entities(text: str) -> str:
-    """Undo Slack's ``&``/``<``/``>`` escaping in flat ``text``.
-    ``blocks`` are raw, so text-vs-blocks comparison needs a common form (every "Copy link"
-    permalink carries ``?thread_ts=…&cid=…``)."""
+    """Undo Slack's ``&``/``<``/``>`` escaping, in one pass so ``&amp;lt;`` stays a literal ``&lt;``.
+    Flat ``text``, attachment fields and Block Kit text objects are escaped; ``rich_text`` elements
+    and ``table`` cells are raw, where unescaping would corrupt entities the author typed."""
     return _SLACK_HTML_ENTITY_RE.sub(lambda match: _SLACK_HTML_ENTITIES[match.group(1)], text or "")
 
 
-def _normalize_slack_text_for_dedupe(text: str, bot_uid: str = "") -> str:
-    """Normalize Slack text for comparison with rendered rich text."""
+def _normalize_slack_text_for_dedupe(text: str, bot_uid: str = "", *, unescape_entities: bool = True) -> str:
+    """Normalize Slack text for comparison with rendered rich text. Rendered rich text is already
+    raw: pass ``unescape_entities=False`` or a typed ``&amp;`` never matches its flat ``&amp;amp;``."""
 
     def _link(match: re.Match) -> str:
         url, label = match.group(1), match.group(2)
@@ -712,7 +714,8 @@ def _normalize_slack_text_for_dedupe(text: str, bot_uid: str = "") -> str:
     canonical = text or ""
     # Order matters: unescape before links (same brackets/``&``); permalinks after links (bare
     # URL); labels after dates (dates carry a label); bot mention after labels (``<@U…|hermes>``).
-    canonical = _unescape_slack_entities(canonical)
+    if unescape_entities:
+        canonical = _unescape_slack_entities(canonical)
     canonical = _SLACK_MRKDWN_LINK_RE.sub(_link, canonical)
     canonical = _SLACK_DATE_RE.sub(_date, canonical)
     canonical = _SLACK_PERMALINK_RE.sub(r"\1", canonical)
@@ -754,7 +757,7 @@ def _extract_additional_text_from_slack_blocks(
                 [{"type": "rich_text", "elements": [element]}]).strip()
             if not rendered:
                 continue
-            normalized = _normalize_slack_text_for_dedupe(rendered, bot_uid)
+            normalized = _normalize_slack_text_for_dedupe(rendered, bot_uid, unescape_entities=False)
             if element_type == "rich_text_preformatted":
                 is_duplicate = normalized in primary_fenced
             else:
@@ -787,6 +790,8 @@ def _serialize_slack_blocks_for_agent(blocks: list, max_chars: int = 6000) -> st
             return [
                 item for item in (_sanitize(v) for v in value) if item not in (None, {}, [], "")]
         if isinstance(value, dict):
+            if value.get("type") in ("plain_text", "mrkdwn") and isinstance(value.get("text"), str):
+                value = {**value, "text": _unescape_slack_entities(value["text"])}
             sanitized = {}
             for key, item in value.items():
                 if key in _BLOCK_SCALAR_KEYS:
@@ -4436,11 +4441,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         att_parts: list[str] = []
         blocks_budget = _SLACK_UNFURL_BLOCKS_MAX_CHARS
         for att in slack_attachments:
-            att_title = att.get("title", "")
+            att_title, att_text, att_footer, att_fallback = (
+                _unescape_slack_entities(str(att.get(key) or "")) for key in ("title", "text", "footer", "fallback"))
             att_url = att.get("title_link", "") or att.get("from_url", "")
-            att_text = att.get("text", "")
-            att_footer = att.get("footer", "")
-            att_fallback = att.get("fallback", "")
             if att.get("is_msg_unfurl") or is_forward(att):  # forwards: append_forwards
                 continue
             if att_title and att_url:
@@ -6079,6 +6082,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         msg_text = (msg.get("text") or "").strip()
         if bot_uid:
             msg_text = msg_text.replace(f"<@{bot_uid}>", "").strip()
+        # Only the comparison copy is unescaped: in ``msg_text`` itself ``&lt;@U…&gt;`` is text the
+        # author typed, and unescaping would make it a live mention that callers strip.
+        msg_text_raw = _unescape_slack_entities(msg_text)
         blocks = msg.get("blocks")
         extras: list[str] = []
 
@@ -6093,23 +6099,17 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             for block in blocks:
                 if (block or {}).get("type", "") not in ("section", "header", "context"):
                     continue
-                text_obj = block.get("text") or {}
-                if not isinstance(text_obj, dict):
-                    continue
-                section_text = (text_obj.get("text") or "").strip()
-                if section_text and _unseen(section_text, msg_text):
-                    extras.append(section_text)
+                for item_text in text_object_items(block):
+                    if _unseen(item_text, msg_text_raw):
+                        extras.append(item_text)
         # Legacy ``attachments``: alerting/CI bots often post empty ``text`` with
         # the real content in attachment fields or nested blocks.
         attachments = msg.get("attachments") or []
         attachments_text = _extract_text_from_slack_attachments(
             attachments, own_ids or ({bot_uid} - {""}), msg_text).strip()
-        if attachments_text and _unseen(attachments_text, msg_text):
+        if attachments_text and _unseen(attachments_text, msg_text_raw):
             extras.append(attachments_text)
         if blocks:
-            # ``msg.text`` escapes ``&`` in URLs but blocks keep it raw; compare unescaped
-            # so already-shown URLs aren't re-listed.
-            msg_text_raw = _unescape_slack_entities(msg_text)
             urls = _extract_urls_from_slack_blocks(blocks)
             new_urls = [u for u in urls if _unseen(u, msg_text_raw)]
             if new_urls:
