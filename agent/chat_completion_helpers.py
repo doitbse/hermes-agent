@@ -3821,6 +3821,7 @@ class _StreamingCall(StreamingWaitMonitor):
 
     def _drive_stream(self):
         self._resolve_stale_timeout()
+        self._resolve_first_chunk_timeout()
         # Delegated children and cron turns run the request INLINE (a worker inside
         # their nested pools wedges before the socket opens) but must still STREAM
         # (edge proxies kill silent POSTs). Only the poll loop moves to a monitor

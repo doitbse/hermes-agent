@@ -44,6 +44,7 @@ def _call(agent, extra=None):
 def test_gemini_thought_stream_gets_short_first_chunk_deadline(extra):
     call = _call(_agent(), extra)
     call._resolve_stale_timeout()
+    call._resolve_first_chunk_timeout()
     assert call._first_chunk_stale_timeout == min(90.0, call._stream_stale_timeout)
 
 
@@ -51,6 +52,7 @@ def test_gemini_thought_stream_gets_short_first_chunk_deadline(extra):
 def test_without_thought_streaming_first_chunk_deadline_equals_stale(extra):
     call = _call(_agent(), extra)
     call._resolve_stale_timeout()
+    call._resolve_first_chunk_timeout()
     assert call._first_chunk_stale_timeout == call._stream_stale_timeout
 
 
@@ -58,12 +60,14 @@ def test_operator_stale_timeout_env_disables_implicit_first_chunk_deadline(monke
     monkeypatch.setenv("HERMES_STREAM_STALE_TIMEOUT", "400")
     call = _call(_agent(), _THOUGHTS)
     call._resolve_stale_timeout()
+    call._resolve_first_chunk_timeout()
     assert call._first_chunk_stale_timeout == call._stream_stale_timeout
 
 
 def test_local_endpoint_keeps_stale_timeout_before_first_chunk():
     call = _call(_agent(base_url="http://127.0.0.1:1/v1", provider="custom", model="m"), _THOUGHTS)
     call._resolve_stale_timeout()
+    call._resolve_first_chunk_timeout()
     assert call._first_chunk_stale_timeout == call._stream_stale_timeout
 
 
@@ -71,9 +75,11 @@ def test_first_chunk_env_override_is_capped_by_stale_timeout(monkeypatch):
     monkeypatch.setenv("HERMES_STREAM_FIRST_CHUNK_TIMEOUT", "45")
     call = _call(_agent())
     call._resolve_stale_timeout()
+    call._resolve_first_chunk_timeout()
     assert call._first_chunk_stale_timeout == 45.0
     monkeypatch.setenv("HERMES_STREAM_FIRST_CHUNK_TIMEOUT", "99999")
     call._resolve_stale_timeout()
+    call._resolve_first_chunk_timeout()
     assert call._first_chunk_stale_timeout == call._stream_stale_timeout
 
 

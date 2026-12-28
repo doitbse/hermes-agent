@@ -591,13 +591,12 @@ class StreamingWaitMonitor:
                 self.agent.base_url, self._stream_stale_timeout)
         else:
             self._stream_stale_timeout = _cch()._cloud_stale_timeout_for(self.agent, self.api_kwargs)
-        self._resolve_first_chunk_timeout()
 
     def _resolve_first_chunk_timeout(self) -> None:
         """Set the pre-first-chunk stale threshold: HERMES_STREAM_FIRST_CHUNK_TIMEOUT, else 90s for a
         cloud Gemini request streaming thoughts (silence there means a dead connection), else the
         post-chunk one. An explicit stale timeout caps the step; the implicit default is raised
-        to it, within the run budget."""
+        to it, within the run budget. Runs after ``_resolve_stale_timeout``."""
         h = _cch()
         stale = self._stream_stale_timeout
         agent = self.agent

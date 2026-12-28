@@ -19,6 +19,7 @@ import pytest
 
 from agent import chat_completion_helpers as helpers
 from agent import chat_completion_stream_monitor as monitor
+from agent.stream_stall import StreamStallTimeout
 
 _ABANDONED = "request abandoned"
 
@@ -99,9 +100,14 @@ def test_wedged_worker_is_abandoned_with_a_retryable_timeout(wedged, caplog):
 
 
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
-def test_worker_that_unwinds_after_a_kill_still_retries(monkeypatch, caplog):
-    """The common path: the kill unblocks the read, the worker retries with a fresh
-    attempt, and no attempt is killed twice, so nothing is abandoned.
+@pytest.mark.parametrize("first_chunk,attempts,message", [
+    (True, 3, "stream stalled for"),  # 1 + 2 retries inside the stream
+    (False, 1, "no first chunk within"),  # the turn loop owns this retry, with the next deadline step
+], ids=["mid_stream", "first_chunk"])
+def test_worker_that_unwinds_after_a_kill_still_retries(monkeypatch, caplog, first_chunk, attempts, message):
+    """The common path: the kill unblocks the read and the worker unwinds. After a first chunk it
+    retries with a fresh attempt; before one it hands a typed stall to the turn loop. No attempt
+    is killed twice, so nothing is abandoned.
 
     Relies on ``tests/agent/conftest.py`` zeroing ``jittered_backoff``: the attempt id moves
     only when the worker STARTS its next attempt, so with this 0.3 s stale window kills
@@ -117,10 +123,11 @@ def test_worker_that_unwinds_after_a_kill_still_retries(monkeypatch, caplog):
 
     def _events():
         opened.append(1)
+        if first_chunk:
+            yield SimpleNamespace(type="ping")
         unblock.wait(timeout=10.0)
         unblock.clear()
         raise httpx.RemoteProtocolError("peer closed connection without sending complete message body")
-        yield  # pragma: no cover - generator marker
 
     agent._anthropic_client.messages.stream.side_effect = _stream_of(_events)
     with caplog.at_level("WARNING"):
@@ -130,7 +137,8 @@ def test_worker_that_unwinds_after_a_kill_still_retries(monkeypatch, caplog):
 
     assert not caller.is_alive(), "the recoverable call never ended"
     assert _ABANDONED not in str(outcome.get("error")), outcome
-    assert len(opened) == 3, f"each kill should lead to a fresh attempt (1 + 2 retries), saw {len(opened)}"
+    assert isinstance(outcome.get("error"), StreamStallTimeout) and message in str(outcome["error"]), outcome
+    assert len(opened) == attempts
     assert _log_count(caplog, "abandoning the request") == 0
 
 

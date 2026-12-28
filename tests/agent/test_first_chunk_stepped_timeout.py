@@ -53,6 +53,7 @@ def _call(agent, extra=None):
 def _resolved(agent, extra=None):
     call = _call(agent, extra)
     call._resolve_stale_timeout()
+    call._resolve_first_chunk_timeout()
     return call._first_chunk_stale_timeout, call._stream_stale_timeout
 
 
@@ -85,6 +86,7 @@ def test_implicit_stale_timeout_is_raised_and_reaches_the_socket(monkeypatch):
     agent._first_chunk_timeouts = 1
     call = _call(agent)
     call._resolve_stale_timeout()
+    call._resolve_first_chunk_timeout()
     assert (call._first_chunk_stale_timeout, call._stream_stale_timeout) == (240.0, 240.0)
     # Strictly later: an equal socket deadline could beat the watchdog and hide the stall from the step count.
     assert call._stream_timeouts()[1] > 240.0
