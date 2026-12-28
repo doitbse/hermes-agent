@@ -4578,8 +4578,9 @@ def _build_bedrock_client(provider: str, model: Optional[str], *, raw_codex: boo
 
 
 def _build_vertex_client(provider: str, model: Optional[str]) -> tuple[Optional[Any], Optional[str]]:
-    """Non-Claude models on Google Vertex AI (Claude: ``_resolve_vertex_arm``): Gemini → native
-    ``generateContent`` (GeminiNativeClient) with an OAuth2 bearer; anything else → OpenAI-compat."""
+    """Non-Claude models on Google Vertex AI (Claude: ``_resolve_vertex_arm``) with an OAuth2 bearer: Gemini on
+    the native client the vertex profile supplies, any other model (and Gemini without a capable Google
+    plugin) on the OpenAI-compatible endpoint."""
     try:
         from agent.vertex_adapter import get_vertex_config, has_vertex_credentials, vertex_base_url_for_model
     except ImportError:
@@ -4594,19 +4595,11 @@ def _build_vertex_client(provider: str, model: Optional[str]) -> tuple[Optional[
         return None, None
     final_model = _normalize_resolved_model(model or "google/gemini-3-flash-preview", provider)
     base_url = vertex_base_url_for_model(base_url, final_model)
-    # The vertex profile supplies the native client on a ``…/publishers/google`` (Gemini) base; None on
-    # ``…/endpoints/openapi`` (other Model Garden slugs), which keeps the OpenAI client below.
-    from providers import get_provider_profile
-    profile = get_provider_profile("vertex")
     try:
-        native = profile.create_client(api_key=token, base_url=base_url, auxiliary_chain=True) if profile else None
-    except Exception as exc:
-        logger.warning("resolve_provider_client: cannot create Vertex Gemini native client: %s", exc)
-        return None, None
-    if native is not None:
-        logger.debug("resolve_provider_client: vertex gemini native (%s)", final_model)
-        return native, final_model
-    try:
+        client = _api_key_profile_supplied_client("vertex", api_key=token, base_url=base_url, auxiliary_chain=True)
+        if client is not None:
+            logger.debug("resolve_provider_client: vertex native gemini (%s)", final_model)
+            return client, final_model
         # Aliased import: a bare `from openai import OpenAI` would shadow the module-level lazy proxy.
         from openai import OpenAI as _VertexOpenAI
         client = install_llm_response_hook(_VertexOpenAI(api_key=token, base_url=base_url))

@@ -1019,8 +1019,7 @@ class ClientLifecycleMixin:
         try:
             from agent.vertex_adapter import get_vertex_config, vertex_base_url_for_model
             token, base_url = get_vertex_config()
-            # Re-derive per model, or a non-Gemini session snaps back to the Gemini-only native base.
-            base_url = vertex_base_url_for_model(base_url, self.model) if base_url else base_url
+            base_url = vertex_base_url_for_model(base_url, self.model)
         except Exception as exc:
             logger.debug("Vertex credential refresh failed: %s", exc)
             return False

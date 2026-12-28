@@ -8,6 +8,9 @@ AuthError when credentials can't be resolved. No network calls.
 from __future__ import annotations
 
 import pytest
+from openai import OpenAI
+
+from tests.fakes.gemini_profile import FakeNativeClient, install_gemini_plugin
 
 
 def test_resolve_runtime_provider_raises_autherror_when_unresolved(monkeypatch):
@@ -96,13 +99,14 @@ def _vertex_cli_shell(monkeypatch, tmp_path, *, loadable: bool):
 def test_gateway_backed_cli_resolves_vertex_route_without_minting(monkeypatch, tmp_path):
     """The classic CLI is a thin client: the gateway session mints the Vertex token for the turn it
     runs. Resolving the CLI's route must not run a second OAuth exchange per launch."""
+    install_gemini_plugin(monkeypatch, "absent")
     shell, mints = _vertex_cli_shell(monkeypatch, tmp_path, loadable=True)
 
     assert shell._ensure_runtime_credentials() is True
     assert mints == [], "the CLI process minted a Vertex token the gateway mints again"
     assert shell.provider == "vertex"
     assert shell.base_url == (
-        "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/sa-proj/locations/us-central1/publishers/google")
+        "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/sa-proj/locations/us-central1/endpoints/openapi")
     assert callable(shell.api_key)
     # A caller that really sends from this process still gets a token, minted once and reused.
     assert shell.api_key() == shell.api_key() == "ya29.minted-1"
@@ -119,53 +123,96 @@ def test_gateway_backed_cli_keeps_vertex_credential_failure_copy(monkeypatch, tm
     assert mints == []
 
 
-_VERTEX_NATIVE = "https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/publishers/google"
-_VERTEX_OPENAPI = "https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/endpoints/openapi"
+_ROOT = "https://aiplatform.googleapis.com/v1beta1/projects/my-gcp-project/locations/global"
+_NATIVE, _OPENAPI = f"{_ROOT}/publishers/google", f"{_ROOT}/endpoints/openapi"
+_GEMINI, _LLAMA = "google/gemini-3.8-flash", "meta/llama-4-maverick"
 
 
-def test_vertex_profile_supplies_native_gemini_client_only_on_publishers_google():
-    """The main agent reaches GeminiNativeClient through ``VertexProfile.create_client`` (no core import of
-    the Google plugin); the OpenAI-compat sibling keeps the standard client."""
-    import providers
-
-    vertex = providers.get_provider_profile("vertex")
-    client = vertex.create_client(api_key="ya29.tok", base_url=_VERTEX_NATIVE)
-    assert type(client).__name__ in {"GeminiClient", "GeminiNativeClient"}
-    assert client._headers()["Authorization"] == "Bearer ya29.tok"
-    assert vertex.create_client(api_key="ya29.tok", base_url=_VERTEX_OPENAPI) is None
-    assert vertex.strict_client is True
-
-
-def test_vertex_profile_native_base_sends_native_thinking_config_and_output_reservation():
-    import providers
-
-    from agent.gemini_model_family import GEMINI_DEFAULT_MAX_OUTPUT_TOKENS
-
-    vertex = providers.get_provider_profile("vertex")
-    rc = {"enabled": True, "effort": "high"}
-    native = vertex.build_extra_body(model="google/gemini-3.8-flash", base_url=_VERTEX_NATIVE, reasoning_config=rc)
-    assert native["thinking_config"] == {"includeThoughts": True, "thinkingLevel": "high"}
-    assert "extra_body" not in native
-    compat = vertex.build_extra_body(model="google/gemini-3.8-flash", base_url=_VERTEX_OPENAPI, reasoning_config=rc)
-    assert compat == {"extra_body": {"google": {"thinking_config": {"include_thoughts": True, "thinking_level": "high"}}}}
-    assert vertex.implicit_max_output_tokens(base_url=_VERTEX_NATIVE) == GEMINI_DEFAULT_MAX_OUTPUT_TOKENS
-    assert vertex.implicit_max_output_tokens(base_url=_VERTEX_OPENAPI) is None
-
-
-@pytest.mark.parametrize(("model", "stale_base", "native"), [
-    ("meta/llama-4-maverick", _VERTEX_NATIVE, False),     # Gemini-era base, non-Gemini override → OpenAI-compat
-    ("google/gemini-3.8-flash", _VERTEX_OPENAPI, True),   # OpenAI-compat base, Gemini override → native
+@pytest.mark.parametrize(("plugin", "target", "path"), [
+    ("capable", _GEMINI, "/publishers/google"), ("capable", _LLAMA, "/endpoints/openapi"),
+    ("legacy", _GEMINI, "/endpoints/openapi"), ("absent", _GEMINI, "/endpoints/openapi"),
 ])
-def test_create_openai_client_rederives_vertex_base_for_the_current_model(model, stale_base, native):
+def test_runtime_base_follows_the_target_model_not_the_config_default(monkeypatch, plugin, target, path):
+    import agent.vertex_adapter as va
+    from hermes_cli import runtime_provider as rp
+
+    install_gemini_plugin(monkeypatch, plugin)
+    monkeypatch.setattr(va, "get_vertex_config", lambda: ("ya29.token", _OPENAPI))
+    monkeypatch.setattr(rp, "_get_model_config", lambda: {"default": _LLAMA if target == _GEMINI else _GEMINI})
+    runtime = rp.resolve_runtime_provider(requested="vertex", target_model=target)
+    assert runtime["base_url"] == _ROOT + path
+
+
+def _agent(model):
     from types import SimpleNamespace
 
+    return SimpleNamespace(provider="vertex", model=model, api_mode="chat_completions",
+                           _client_log_context=lambda: "", _build_keepalive_http_client=lambda *_a, **_k: None)
+
+
+@pytest.mark.parametrize("stale_base", [_NATIVE, _OPENAPI])
+@pytest.mark.parametrize(("plugin", "model", "native"), [
+    ("capable", _GEMINI, True), ("capable", _LLAMA, False), ("legacy", _GEMINI, False), ("absent", _GEMINI, False),
+])
+def test_main_client_serves_the_current_model(monkeypatch, stale_base, plugin, model, native):
+    """Whatever base the kwargs were captured with, and with the callable key of ``deferred_token_mint``."""
     from agent.agent_runtime_helpers import create_openai_client
 
-    agent = SimpleNamespace(provider="vertex", model=model, _client_log_context=lambda: "",
-                            _build_keepalive_http_client=lambda *_a, **_k: None)
-    client = create_openai_client(agent, {"api_key": "ya29.tok", "base_url": stale_base}, reason="t", shared=False)
+    def token() -> str:
+        raise AssertionError("building a client must not mint a token")
+
+    install_gemini_plugin(monkeypatch, plugin)
+    kwargs = {"api_key": token, "base_url": stale_base}
+    client = create_openai_client(_agent(model), kwargs, reason="test", shared=False)
+    assert isinstance(client, FakeNativeClient if native else OpenAI)
+    assert str(client.base_url).rstrip("/") == (_NATIVE if native else _OPENAPI)
     if native:
-        assert type(client).__name__ in {"GeminiClient", "GeminiNativeClient"}
-        assert client.base_url.endswith("/publishers/google")
-    else:
-        assert str(client.base_url).rstrip("/").endswith("/endpoints/openapi")
+        assert client.api_key is token
+    assert kwargs["base_url"] == stale_base, "the caller's kwargs are read-only"
+
+
+def test_native_client_failure_is_not_replaced_by_an_openai_client(monkeypatch):
+    import providers
+    from agent.agent_runtime_helpers import create_openai_client
+
+    install_gemini_plugin(monkeypatch, "capable")
+
+    def broken(**_kwargs):
+        raise RuntimeError("native client failed")
+
+    monkeypatch.setattr(providers.get_provider_profile("gemini"), "create_client", broken)
+    with pytest.raises(RuntimeError, match="native client failed"):
+        create_openai_client(_agent(_GEMINI), {"api_key": "ya29.t", "base_url": _NATIVE}, reason="test", shared=False)
+
+
+@pytest.mark.parametrize("base", [_NATIVE, _OPENAPI])
+def test_request_body_matches_the_client_that_sends_it(monkeypatch, base):
+    import providers
+
+    vertex = providers.get_provider_profile("vertex")
+    call = {"model": _GEMINI, "base_url": base, "reasoning_config": {"enabled": True, "effort": "high"}}
+
+    install_gemini_plugin(monkeypatch, "capable")
+    assert vertex.build_extra_body(**call) == {"thinking_config": {"native": _NATIVE}}
+    assert vertex.implicit_max_output_tokens(model=_GEMINI, base_url=base) == 65_535
+    assert vertex.implicit_max_output_tokens(model=_LLAMA, base_url=base) is None
+
+    install_gemini_plugin(monkeypatch, "absent")
+    assert vertex.build_extra_body(**call) == {
+        "extra_body": {"google": {"thinking_config": {"include_thoughts": True, "thinking_level": "high"}}}}
+    assert vertex.implicit_max_output_tokens(model=_GEMINI, base_url=base) is None
+
+
+@pytest.mark.parametrize(("plugin", "model", "expected"), [
+    ("capable", _GEMINI, _NATIVE), ("capable", _LLAMA, _OPENAPI), ("legacy", _GEMINI, _OPENAPI),
+])
+def test_401_refresh_keeps_the_model_on_its_endpoint(monkeypatch, plugin, model, expected):
+    import agent.vertex_adapter as va
+    from agent.client_lifecycle import ClientLifecycleMixin
+
+    install_gemini_plugin(monkeypatch, plugin)
+    monkeypatch.setattr(va, "get_vertex_config", lambda: ("ya29.fresh", _OPENAPI))
+    agent, adopted = _agent(model), []
+    agent._adopt_openai_credentials = lambda token, base, *, reason: adopted.append((token, base)) or True
+    assert ClientLifecycleMixin._try_refresh_vertex_client_credentials(agent) is True
+    assert adopted == [("ya29.fresh", expected)]

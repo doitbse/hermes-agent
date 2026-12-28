@@ -32,6 +32,10 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 import pytest
+from openai import AsyncOpenAI, OpenAI
+
+from agent.auxiliary_client import resolve_provider_client
+from tests.fakes.gemini_profile import FakeNativeClient, install_gemini_plugin
 
 
 # ---------------------------------------------------------------------------
@@ -359,14 +363,14 @@ class TestVertexAnthropicDispatch:
 # ---------------------------------------------------------------------------
 
 
-
 def _gemini_native_attr(name):
-    """A name from the bundled google plugin's native adapter (loaded by provider discovery)."""
+    """A name from the installed Google plugin's native adapter; skips when no capable plugin is installed."""
     import importlib
 
-    import providers
+    from agent.vertex_adapter import vertex_gemini_profile
 
-    providers.get_provider_profile("gemini")
+    if vertex_gemini_profile() is None:
+        pytest.skip("the Google model-provider plugin (supports_vertex_oauth_bearer) is not installed")
     return getattr(importlib.import_module("plugins.model_providers.google.native_adapter"), name)
 
 
@@ -375,73 +379,6 @@ _NATIVE_BASE = "https://aiplatform.googleapis.com/v1beta1/projects/p/locations/g
 
 class TestVertexGeminiDispatch:
     """Vertex + ``google/`` / bare ``gemini-*`` / empty model → native generateContent (OAuth bearer)."""
-
-    def test_google_prefix_builds_native_gemini_client(self):
-        from agent.auxiliary_client import resolve_provider_client
-        GeminiNativeClient = _gemini_native_attr("GeminiNativeClient")
-
-        with (
-            patch("agent.vertex_adapter.has_vertex_credentials", return_value=True),
-            patch("agent.vertex_adapter.get_vertex_config",
-                  return_value=("ya29.mocked-token", _NATIVE_BASE)),
-        ):
-            client, model = resolve_provider_client(
-                "vertex", "google/gemini-3.1-pro-preview",
-            )
-        assert isinstance(client, GeminiNativeClient)
-        assert model == "google/gemini-3.1-pro-preview"
-        assert client.base_url.endswith("/publishers/google")
-        headers = client._headers()
-        assert headers["Authorization"] == "Bearer ya29.mocked-token"
-        assert "x-goog-api-key" not in headers
-
-    def test_no_model_falls_through_to_gemini_default(self):
-        """No caller-supplied model → the default aux Gemini slug picks
-        up. ``resolve_vision_provider_client``'s auto branch relies on
-        this to stand up a client on machines where ``auxiliary.vision``
-        isn't configured."""
-        from agent.auxiliary_client import resolve_provider_client
-        GeminiNativeClient = _gemini_native_attr("GeminiNativeClient")
-
-        with (
-            patch("agent.vertex_adapter.has_vertex_credentials", return_value=True),
-            patch("agent.vertex_adapter.get_vertex_config",
-                  return_value=("ya29.mocked-token", _NATIVE_BASE)),
-        ):
-            client, model = resolve_provider_client("vertex")
-        assert isinstance(client, GeminiNativeClient)
-        assert model.startswith("google/")
-
-    def test_bare_gemini_slug_uses_native_client(self):
-        """Bare ``gemini-*`` stays on the Gemini path — the Anthropic
-        widening only matches ``claude-*``."""
-        from agent.auxiliary_client import resolve_provider_client
-        GeminiNativeClient = _gemini_native_attr("GeminiNativeClient")
-
-        with (
-            patch("agent.vertex_adapter.has_vertex_credentials", return_value=True),
-            patch("agent.vertex_adapter.get_vertex_config",
-                  return_value=("ya29.mocked-token", _NATIVE_BASE)),
-        ):
-            client, model = resolve_provider_client(
-                "vertex", "gemini-3.1-pro-preview",
-            )
-        assert isinstance(client, GeminiNativeClient)
-        assert "claude" not in (model or "").lower()
-
-    def test_non_gemini_model_garden_slug_uses_openai_compat(self):
-        """``meta/…`` 404s on the Google publisher path → OpenAI-compat ``endpoints/openapi`` sibling."""
-        from agent.auxiliary_client import resolve_provider_client
-        from openai import OpenAI
-
-        with (
-            patch("agent.vertex_adapter.has_vertex_credentials", return_value=True),
-            patch("agent.vertex_adapter.get_vertex_config",
-                  return_value=("ya29.mocked-token", _NATIVE_BASE)),
-        ):
-            client, _ = resolve_provider_client("vertex", "meta/llama-4-maverick")
-        assert isinstance(client, OpenAI)
-        assert str(client.base_url).rstrip("/").endswith("/endpoints/openapi")
 
     def test_missing_gcp_credentials_returns_none(self):
         from agent.auxiliary_client import resolve_provider_client
@@ -482,6 +419,51 @@ class TestVertexGeminiDispatch:
                 "vertex", "google/gemini-3.1-pro-preview", async_mode=True,
             )
         assert isinstance(client, AsyncGeminiNativeClient)
+
+
+# ---------------------------------------------------------------------------
+# Native Gemini routing depends on what the installed Google plugin can do
+# ---------------------------------------------------------------------------
+
+_ROOT = "https://aiplatform.googleapis.com/v1beta1/projects/my-gcp-project/locations/global"
+_NATIVE, _OPENAPI = f"{_ROOT}/publishers/google", f"{_ROOT}/endpoints/openapi"
+
+
+@pytest.fixture
+def vertex_credentials(monkeypatch):
+    import agent.vertex_adapter as va
+
+    monkeypatch.setattr(va, "has_vertex_credentials", lambda: True)
+    monkeypatch.setattr(va, "get_vertex_config",
+                        lambda: ("ya29.token", va.build_vertex_base_url("my-gcp-project", "global")))
+
+
+@pytest.mark.parametrize("model", ["google/gemini-3.1-pro-preview", "gemini-3.1-pro-preview", None])
+def test_gemini_uses_the_plugin_client_on_the_native_base(monkeypatch, vertex_credentials, model):
+    install_gemini_plugin(monkeypatch, "capable")
+    client, resolved = resolve_provider_client("vertex", model)
+    assert isinstance(client, FakeNativeClient)
+    assert (client.api_key, client.base_url) == ("ya29.token", _NATIVE)
+    assert "gemini" in resolved
+
+
+@pytest.mark.parametrize("plugin", ["legacy", "absent"])
+@pytest.mark.parametrize("async_mode,client_type", [(False, OpenAI), (True, AsyncOpenAI)])
+def test_gemini_stays_openai_compatible_without_a_capable_plugin(monkeypatch, vertex_credentials, plugin, async_mode, client_type):
+    install_gemini_plugin(monkeypatch, plugin)
+    client, model = resolve_provider_client("vertex", "google/gemini-3.1-pro-preview", async_mode=async_mode)
+    assert isinstance(client, client_type)
+    assert client.api_key == "ya29.token"
+    assert str(client.base_url).rstrip("/") == _OPENAPI
+    assert model == "google/gemini-3.1-pro-preview"
+
+
+@pytest.mark.parametrize("plugin", ["capable", "legacy", "absent"])
+def test_other_model_garden_models_are_always_openai_compatible(monkeypatch, vertex_credentials, plugin):
+    install_gemini_plugin(monkeypatch, plugin)
+    client, _ = resolve_provider_client("vertex", "meta/llama-4-maverick")
+    assert isinstance(client, OpenAI)
+    assert str(client.base_url).rstrip("/") == _OPENAPI
 
 
 # ---------------------------------------------------------------------------
