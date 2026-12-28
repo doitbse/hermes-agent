@@ -143,7 +143,7 @@ class TestVertexAnthropicDispatch:
                 return_value=_mock_google_credentials(),
             ),
             patch(
-                "agent.anthropic_vertex_adapter._get_anthropic_sdk",
+                "agent.anthropic_adapter._get_anthropic_sdk",
                 return_value=_mock_anthropic_sdk(),
             ),
         )
@@ -261,7 +261,7 @@ class TestVertexAnthropicDispatch:
                 return_value=_mock_google_credentials(),
             ),
             patch(
-                "agent.anthropic_vertex_adapter._get_anthropic_sdk",
+                "agent.anthropic_adapter._get_anthropic_sdk",
                 return_value=None,
             ),
         ):
