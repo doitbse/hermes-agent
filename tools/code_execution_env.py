@@ -14,8 +14,10 @@ from typing import Dict
 
 from agent.runtime_cwd import process_cwd, scope_terminal_cwd
 from agent.turn_lineage import mark_turn_child_env
+from gateway.session_context import session_context_engaged
 from pm.user_facing import git_path_for_children
 from session_rules.local_create import is_secret_env_name
+from terminal_backends.local import _bridge_session_context_vars
 from terminal_backends.local_env_policy import (
     _bootstrap_token_env_now, _is_always_strip, _plugin_terminal_env_strip_folded)
 from terminal_backends.workspace_paths import _TERMINAL_CWD_SENTINELS, _registered_task_cwd_override
@@ -40,6 +42,18 @@ _SAFE_ENV_PREFIXES = ("PATH", "HOME", "USER", "LANG", "LC_", "TERM", "TMPDIR", "
 # while still inheriting HERMES_HOME.
 _HERMES_CHILD_ALLOWED = frozenset({
     "HERMES_HOME", "HERMES_PROFILE", "HERMES_CONFIG", "HERMES_ENV", "HERMES_DELEGATED_CHILD_CONTEXT",
+})
+
+# Session metadata a local cell receives, refreshed on every cell: the names ``terminal`` bridges
+# (``gateway.session_context._VAR_MAP``, cron and UI-tab ids included). Listed by hand so a new
+# bridged name reaches user code only on purpose. HERMES_SESSION_KEY is a route key, not a credential.
+SESSION_ENV_ALLOWED = frozenset({
+    "HERMES_SESSION_PLATFORM", "HERMES_SESSION_SOURCE", "HERMES_SESSION_CHAT_ID", "HERMES_SESSION_CHAT_TYPE",
+    "HERMES_SESSION_CHAT_NAME", "HERMES_SESSION_THREAD_ID", "HERMES_SESSION_USER_ID", "HERMES_SESSION_USER_ID_ALT",
+    "HERMES_SESSION_USER_NAME", "HERMES_SESSION_SCOPE_ID", "HERMES_SESSION_KEY", "HERMES_SESSION_ID",
+    "HERMES_SESSION_MESSAGE_ID", "HERMES_SESSION_PROFILE", "HERMES_SESSION_PARENT_CHAT_ID",
+    "HERMES_SESSION_ACTOR_ID", "HERMES_SESSION_ACTOR_NAME", "HERMES_UI_SESSION_ID", "HERMES_CRON_SESSION",
+    "HERMES_CRON_AUTO_DELIVER_PLATFORM", "HERMES_CRON_AUTO_DELIVER_CHAT_ID", "HERMES_CRON_AUTO_DELIVER_THREAD_ID",
 })
 
 # Windows-only: without these the CRT itself fails — socket.socket() raises
@@ -128,6 +142,28 @@ def _scrub_child_env(source_env, is_passthrough=None, is_windows=None, toolchain
             if key in scoped:
                 scrubbed[key] = scoped[key]
     return delegated_child_subprocess_env(scrubbed)
+
+
+def current_session_env() -> dict[str, str]:
+    """The calling turn's session metadata, exactly as ``terminal`` bridges it: a bound value is kept
+    even when it is ``""`` (an empty actor id means "no single trusted speaker", an absent one sends
+    scripts to the user id), an unbound name is omitted. Call it on the turn's own thread: the values
+    live in ContextVars. ``os.environ`` may hold another session's, so once a session context is
+    engaged it is never read. As in ``terminal``, a plugin's ``strip_env_keys`` withholds what comes
+    from ``os.environ`` but not a bound value, which is overlaid afterwards. A name that is also a
+    secret-source token is withheld, except an empty actor id or name: without it the user id would
+    name the wrong speaker."""
+    env: dict[str, str] = {}
+    if not session_context_engaged():
+        plugin_strip = _plugin_terminal_env_strip_folded()
+        env.update((name, value) for name in SESSION_ENV_ALLOWED
+                   if name.upper() not in plugin_strip and (value := os.environ.get(name)) is not None)
+    _bridge_session_context_vars(env)
+    bootstrap = _bootstrap_token_env_now()
+    return {name: value for name, value in env.items()
+            if name in SESSION_ENV_ALLOWED
+            and ((value == "" and name in ("HERMES_SESSION_ACTOR_ID", "HERMES_SESSION_ACTOR_NAME"))
+                 or (name.upper() not in bootstrap and not _is_always_strip(name)))}
 
 
 def _build_child_env(*, rpc_endpoint: str, rpc_token: str, tmpdir: str,

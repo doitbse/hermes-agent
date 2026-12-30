@@ -6,9 +6,10 @@ scrubbing, ``_rpc_server_loop`` token + per-cell tool budget, ANSI strip + secre
 redaction) — only lifetime widens. (2) A wedged kernel dies, never hangs the agent:
 timeout/interrupt kills the process tree and drops the registry entry; state loss is
 deliberate (a cell cannot be interrupted in place safely). (3) Env frozen at spawn:
-later passthrough is invisible until ``reset=true`` (the result names the kernel).
+later passthrough is invisible until ``reset=true`` (the result names the kernel). Only the
+session metadata (``SESSION_ENV_ALLOWED``) is replaced on every cell and removed after it.
 
-Wire protocol: one JSON request per stdin line ``{"id", "code"}``; replies framed on
+Wire protocol: one JSON request per stdin line ``{"id", "code", "cwd", "session_env"}``; replies framed on
 stdout as ``<SENTINEL> <byte-length>\\n<json>`` with a per-kernel random SENTINEL from
 the env. Bytes outside frames are raw fd output attributed to the running cell (calls
 are serialized per kernel). A forged frame can only fake its own cell result.
@@ -41,6 +42,7 @@ from agent import deadline as agent_deadline
 from agent.delegation_context import current_delegation_id, is_delegated_child_context
 from agent.redaction.cut import CONTEXT_CHARS, seal
 from hermes_cli._subprocess_compat import agent_job_prefix
+from tools.code_execution_env import SESSION_ENV_ALLOWED, current_session_env
 from tools.code_execution_rpc import RpcLog, dispatch_sandbox_call, in_flight_fields, tool_errors_since
 from tools.context import prompt_callback_accessors
 from tools.results import truncation_notice
@@ -76,8 +78,11 @@ _STDERR_END_WAIT_S = 2.0
 
 # Shared by both generated runners (which define _CAPTURE_LIMIT first): exec one request in the
 # persistent GLOBALS namespace, build the payload. `__name__` is `__main__` as on the per-call path.
-RUNNER_CELL_SOURCE = '''\
+RUNNER_CELL_SOURCE = f"_SESSION_ENV_ALLOWED = frozenset({sorted(SESSION_ENV_ALLOWED)!r})\n" + '''\
 GLOBALS = {"__name__": "__main__", "__builtins__": __builtins__}
+# The mapping that writes through to the process environment subprocesses inherit. A cell can
+# rebind os.environ; the session metadata is always set and cleared on this one.
+_ORIG_ENVIRON = os.environ
 # Only terminal-initiated cwd changes override Python's own os.chdir between cells.
 _LAST_TERMINAL_CWD = None
 # Relative PYTHONPATH components (an empty one means the cwd) were made absolute against the
@@ -189,6 +194,25 @@ def _starting_directory():
         return ""
 
 
+def _clear_session_env():
+    # Every allowed name, listed or not: deleting also unsets one a cell set with os.putenv.
+    extra = [name for name in list(_ORIG_ENVIRON) if name.startswith("HERMES_SESSION_")]
+    for name in _SESSION_ENV_ALLOWED.union(extra):
+        try:
+            del _ORIG_ENVIRON[name]
+        except KeyError:  # not set, or a thread an earlier cell left running removed it first
+            pass
+
+
+def _refresh_session_env(session_env):
+    """Replace the session metadata wholesale: a name this turn lacks must not keep the value an
+    earlier turn, or a cell's own os.environ write, left behind. A bound "" is set as ""."""
+    _clear_session_env()
+    for name, value in session_env.items():
+        if name in _SESSION_ENV_ALLOWED and isinstance(value, str):
+            _ORIG_ENVIRON[name] = value.replace("\\x00", "")  # os.environ raises on a NUL
+
+
 def run_cell(request, execution_count):
     """Exec one cell; returns (response payload, FULL stdout text)."""
     global _LAST_TERMINAL_CWD
@@ -198,8 +222,17 @@ def run_cell(request, execution_count):
     # the last cell, so a fix that "still fails" is not mistaken for a wrong fix.
     stale_modules = _scan_edited_modules(True)
     started_in = ""
+    env_tainted = False  # the host retires a kernel whose environment it can no longer vouch for
     try:
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            if "session_env" in request:  # the remote runner sends none, like its terminal
+                if os.environ is not _ORIG_ENVIRON:  # a leftover thread's copy may name an earlier sender
+                    env_tainted, os.environ = True, _ORIG_ENVIRON
+                try:
+                    _refresh_session_env(request["session_env"])
+                except Exception:
+                    env_tainted = True
+                    raise  # never run the cell under a half-set identity
             # The session's terminal cwd moves the cell, not the kernel. Only a CHANGED terminal
             # cwd overrides a cell's own os.chdir, so Python-side chdir still persists otherwise.
             terminal_cwd = request.get("cwd")
@@ -212,6 +245,14 @@ def run_cell(request, execution_count):
         status, trace = "exit", "SystemExit: " + repr(exc.code)
     except BaseException:
         status, trace = "error", traceback.format_exc()
+    finally:
+        # Between cells the kernel is in no turn: a thread this cell left running must not act as its sender.
+        if "session_env" in request:
+            try:
+                _clear_session_env()
+            except Exception:  # the cell may have broken the mapping; the kernel must still reply
+                env_tainted = True
+            env_tainted = env_tainted or os.environ is not _ORIG_ENVIRON
     _scan_edited_modules(False)  # modules this cell imported are watched from now on
     stdout_text, stdout_clipped = _clip(out.getvalue())
     stderr_text, stderr_clipped = _clip(err.getvalue())
@@ -224,6 +265,7 @@ def run_cell(request, execution_count):
         "stdout_clipped": stdout_clipped, "stderr_clipped": stderr_clipped,
         "stdout_after": _after_clip(out.getvalue()), "stderr_after": _after_clip(err.getvalue()),
         "traceback": trace, "execution_count": execution_count, "cwd": started_in,
+        "env_tainted": env_tainted,
     }, out.getvalue()
 '''
 
@@ -515,6 +557,11 @@ class SessionKernel:
         dead made every racer replace it, orphaning the winner's process outside the registry."""
         return self.proc is not None and self.proc.poll() is not None
 
+    def retired(self) -> bool:
+        """True once this kernel can run no further cell: torn down (its signalled process may not have
+        exited yet), or its process ended by itself."""
+        return self.stop_event.is_set() or self.dead()
+
     def teardown(self) -> None:
         self.stop_event.set()
         if self.alive():
@@ -609,6 +656,8 @@ _LOST_STATE_NOTES = {
              "kernel was started."),
     "failed": ("The previous session kernel was discarded after an internal error; state from earlier "
                "calls was lost and a fresh kernel was started."),
+    "env_replaced": ("The previous session kernel was retired because a cell replaced or broke os.environ; state "
+                     "from earlier calls was lost and a fresh kernel was started. Change os.environ in place instead."),
 }
 
 
@@ -1237,34 +1286,62 @@ def execute_in_session_kernel(
         child_python = os.path.join(child_cwd or os.getcwd(), child_python)
     key = (_resolve_owner(task_id) or "", mode, child_python, tuple(sorted(sandbox_tools)))
     exec_start = time.monotonic()
-    kernel, state_reset = _acquire_kernel(key, reset, pinned=is_delegated_child_context())
-    try:
-        return _run_cell(kernel, key, code, task_id=task_id, child_python=child_python, child_cwd=child_cwd,
-                         sandbox_tools=sandbox_tools, timeout=timeout, max_tool_calls=max_tool_calls,
-                         is_interrupted=is_interrupted, exec_start=exec_start, state_reset=state_reset,
-                         session_id=session_id, turn_id=turn_id, conversation_id=conversation_id,
-                         missing_cwd=missing_cwd)
-    finally:
-        with _REGISTRY.lock:
-            kernel.attached -= 1
-            kernel.last_used = time.monotonic()
-            # Dropped from the registry (reset/dead/reaped) while cells were still attached:
-            # the last one out owns the teardown.
-            orphaned = kernel.attached == 0 and _KERNELS.get(key) is not kernel
-        if orphaned:
-            kernel.teardown()
+    state_reset = False
+    # Twice at most: a cell queued behind one that ended the kernel moves to a fresh kernel once.
+    for retry in (False, True):
+        # Only the first acquire resets: by the retry, the registered kernel may be another cell's.
+        kernel, was_reset = _acquire_kernel(key, reset and not retry, pinned=is_delegated_child_context())
+        state_reset = state_reset or was_reset
+        try:
+            result = _run_cell(kernel, key, code, task_id=task_id, child_python=child_python, child_cwd=child_cwd,
+                               sandbox_tools=sandbox_tools, timeout=timeout, max_tool_calls=max_tool_calls,
+                               is_interrupted=is_interrupted, exec_start=exec_start, state_reset=state_reset,
+                               session_id=session_id, turn_id=turn_id, conversation_id=conversation_id,
+                               missing_cwd=missing_cwd)
+        finally:
+            with _REGISTRY.lock:
+                kernel.attached -= 1
+                kernel.last_used = time.monotonic()
+                # Dropped from the registry (reset/dead/reaped) while cells were still attached:
+                # the last one out owns the teardown.
+                orphaned = kernel.attached == 0 and _KERNELS.get(key) is not kernel
+            if orphaned:
+                kernel.teardown()
+        if result is not None:
+            return result
+        if is_interrupted():  # the stop that ended the kernel covers this cell too: do not start it
+            break
+    return _not_started_result(is_interrupted(), exec_start)
+
+
+def _not_started_result(interrupted: bool, exec_start: float) -> str:
+    """The result of a cell whose kernel was retired before its code was sent."""
+    from tools.code_execution_tool import _error_result, _format_interrupted_output
+    duration = round(time.monotonic() - exec_start, 2)
+    if interrupted:
+        return json.dumps({
+            "status": "interrupted", "output": _format_interrupted_output(""), "exit_code": -1,
+            "error": "Interrupted while waiting for the session kernel; this code did not run.",
+            "tool_calls_made": 0, "duration_seconds": duration}, ensure_ascii=False)
+    return _error_result("Other cells ended the session kernel twice while this one was waiting for it; "
+                         "this code did not run. Call again to run it on a fresh kernel.", duration=duration)
 
 
 def _run_cell(kernel: SessionKernel, key: tuple, code: str, *, task_id: str, child_python: str,
               child_cwd: str, sandbox_tools: frozenset, timeout: int, max_tool_calls: int,
               is_interrupted, exec_start: float, state_reset: bool,
               session_id: str | None = None, turn_id: str | None = None,
-              conversation_id: str | None = None, missing_cwd: str = "") -> str:
+              conversation_id: str | None = None, missing_cwd: str = "") -> Optional[str]:
+    """Run one cell on *kernel*. ``None`` means the kernel was retired while this cell waited for its
+    lock and nothing was sent, so the caller may run it elsewhere; once the request is written every
+    outcome is a result, because the code may have run."""
     reused, lost_why = True, ""
     # Captured on the calling thread BEFORE the cell runs (the snapshot a per-call RPC thread
     # would get) and installed on the kernel so RPC dispatches under THIS cell's identity.
     authority = CellAuthority(task_id, session_id, turn_id, conversation_id)
     with kernel.lock:
+        if kernel.retired():
+            return None
         try:
             if kernel.proc is None:
                 # The spawning cell owns the report, so it always rides on a reused=false result.
@@ -1283,7 +1360,9 @@ def _run_cell(kernel: SessionKernel, key: tuple, code: str, *, task_id: str, chi
             # Absolute, and never empty: a relative TERMINAL_CWD must not re-apply inside the kernel,
             # and with no usable rung the cell moves back to the staging dir the kernel launched in.
             cell_cwd = child_cwd or kernel.tmpdir  # already physical and absolute
-            kernel.proc.stdin.write((json.dumps({"id": uuid.uuid4().hex, "code": code, "cwd": cell_cwd}) + "\n").encode("utf-8"))
+            # Read here, not before the lock: another sender joining the turn clears its actor meanwhile.
+            request = {"id": uuid.uuid4().hex, "code": code, "cwd": cell_cwd, "session_env": current_session_env()}
+            kernel.proc.stdin.write((json.dumps(request) + "\n").encode("utf-8"))
             kernel.proc.stdin.flush()
             status, payload = _await_cell(kernel, timeout, is_interrupted)
             if status not in ("timeout", "interrupted"):
@@ -1294,6 +1373,11 @@ def _run_cell(kernel: SessionKernel, key: tuple, code: str, *, task_id: str, chi
                 state_reset=state_reset, lost_why=lost_why, exec_start=exec_start,
             )
             result.update(_cwd_fallback_fields(missing_cwd, payload.get("cwd"), child_cwd, staging_dir))
+            if payload.get("env_tainted"):
+                # After _cell_result, which still reads the cell's full output from the staging dir, and
+                # under kernel.lock, so no other cell can run in this kernel first.
+                _REGISTRY.discard(key, kernel, lost="env_replaced")
+                result["kernel"]["ended"] = True
             return json.dumps(result, ensure_ascii=False)
         except Exception as exc:  # pragma: no cover - defensive parity with per-call
             from tools.code_execution_tool import _error_result
