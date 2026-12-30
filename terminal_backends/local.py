@@ -300,27 +300,42 @@ def _apply_profile_home(env: dict) -> None:
     apply_subprocess_home_env(env)
 
 
-def _inject_session_context_env(env: dict) -> None:
+def _env_text(value: str) -> str:
+    """*value* as an environment can hold it. Chat and user display names come from outside, and a NUL or
+    a lone surrogate (half an emoji) in one would make the whole child spawn raise."""
+    return value.replace("\x00", "").encode("utf-8", "replace").decode("utf-8")
+
+
+def _bridge_session_context_vars(env: dict) -> None:
     """Bridge gateway session ContextVars (HERMES_SESSION_*) into a child env.
     Cross-session leak guard: the vars' last-writer-wins ``os.environ`` mirror may
     belong to another turn on a concurrent multi-session host, so once the session
     context is engaged ContextVars are authoritative — a bound value (incl. "") wins
-    and an _UNSET var is STRIPPED, not inherited. An unengaged CLI keeps the mirror.
-    Then the plugins' values for the child's own session (``ctx.register_session_env``), minus
-    every name :func:`_scrub_credentials` strips (Tier 1, incl. backend ``strip_env_keys``, and
-    Tier 2), so a value never puts back a credential the scrub removed; ``None`` unsets a name."""
+    and an _UNSET var is STRIPPED, not inherited. An unengaged CLI keeps the mirror."""
     try:
         from gateway.session_context import (
-            _UNSET, _VAR_MAP, _bound_session_value, desktop_answers_turn, session_context_engaged)
+            _UNSET, _VAR_MAP, _bound_session_value, session_context_engaged)
     except Exception:
         return
     _engaged = session_context_engaged()
     for var_name in _VAR_MAP:
         value = _bound_session_value(var_name)
         if value is not _UNSET:
-            env[var_name] = "" if value is None else str(value)
+            env[var_name] = "" if value is None else _env_text(str(value))
         elif _engaged:
             env.pop(var_name, None)
+
+
+def _inject_session_context_env(env: dict) -> None:
+    """The session ContextVars (:func:`_bridge_session_context_vars`), then the plugins'
+    values for the child's own session (``ctx.register_session_env``), minus
+    every name :func:`_scrub_credentials` strips (Tier 1, incl. backend ``strip_env_keys``, and
+    Tier 2), so a value never puts back a credential the scrub removed; ``None`` unsets a name."""
+    _bridge_session_context_vars(env)
+    try:
+        from gateway.session_context import desktop_answers_turn
+    except Exception:
+        return
     # Where THIS turn's reply is read (never the session's own fact), so ``hermes config set`` can offer the
     # switch the app draws. Dropped otherwise: a nested Hermes must not inherit its launcher's answer, and
     # a subagent's words go to its parent, not to the app.

@@ -278,6 +278,23 @@ variables by exact name:
 (plus `HERMES_RPC_DIR` / `HERMES_RPC_SOCKET` / `TZ` / `HOME`, which Hermes
 injects explicitly so the RPC channel works).
 
+On the local backend, every call also receives the current session's metadata,
+the same variables `terminal` commands get: `HERMES_SESSION_*` (platform, chat,
+thread, message, user, actor, session key and id), `HERMES_UI_SESSION_ID`,
+`HERMES_CRON_SESSION` and `HERMES_CRON_AUTO_DELIVER_*`. A value the session
+binds as empty is set to `""`, as in `terminal`: an empty
+`HERMES_SESSION_ACTOR_ID` means the turn has no single known speaker, so do not
+fall back to `HERMES_SESSION_USER_ID`. A variable the session does not bind is
+unset. Values plugins add with `register_session_env` are not forwarded.
+
+These variables are set for each call and cleared from `os.environ` when it
+returns. If a cell replaces `os.environ` instead of changing it in place, its
+result is returned as usual, but the kernel is retired after that call and the
+next one starts fresh. Python globals and background threads you start are still
+shared within the conversation's kernel: a value a cell copied into a global
+stays there, and a thread that outlives its call should copy the values it needs
+first.
+
 :::note[Behavior change]
 Earlier versions passed **any** variable whose name began with `HERMES_`
 through to the child. That broad prefix was removed for security hardening: it
